@@ -103,7 +103,7 @@ class AnthropicOnlineRequestProcessor(BaseOnlineRequestProcessor):
                     "content": "Hello, Claude",
                 }
             ],
-            model="claude-3-5-sonnet-latest",
+            model="claude-sonnet-5-5",
         )
 
         return response.headers
