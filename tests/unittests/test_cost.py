@@ -27,4 +27,5 @@ def test_klusterai_cost_charges_output_tokens_at_output_price():
 
 def test_external_model_cost_without_output_price_falls_back_to_input():
     cost = external_model_cost("meta-llama/llama-3.1-8b-instruct/fp-8", provider="inference.net")
-    assert cost["output_cost_per_token"] == cost["input_cost_per_token"]
+    assert cost["input_cost_per_token"] == pytest.approx(0.045 / 1e6)
+    assert cost["output_cost_per_token"] == pytest.approx(0.045 / 1e6)
