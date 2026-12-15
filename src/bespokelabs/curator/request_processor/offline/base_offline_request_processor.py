@@ -183,9 +183,12 @@ class BaseOfflineRequestProcessor(BaseRequestProcessor, ABC):
                 json_string = json.dumps(response.model_dump(mode="json"), default=str)
                 f.write(json_string + "\n")
 
+                if not processed_response:
+                    continue
+
                 # Stream responses to viewer client
                 idx = self.tracker.num_parsed_responses
-                self.tracker.num_parsed_responses = idx + len(responses)
+                self.tracker.num_parsed_responses = idx + len(processed_response)
                 run_in_event_loop(self.viewer_client.stream_response(json_string, idx))
 
         # Log final status
