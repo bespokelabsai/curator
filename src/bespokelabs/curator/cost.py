@@ -73,8 +73,9 @@ def external_model_cost(model, completion_window="*", provider="default"):
     if completion_window not in provider_cost[model]["input_cost_per_million"]:
         raise KeyError(f"Completion window {completion_window} is not supported for {model} by {provider}.")
 
-    cost = provider_cost[model]["input_cost_per_million"][completion_window]
-    return {"input_cost_per_token": cost / 1e6, "output_cost_per_token": cost / 1e6}
+    input_cost = provider_cost[model]["input_cost_per_million"][completion_window]
+    output_cost = provider_cost[model].get("output_cost_per_million", {}).get(completion_window, input_cost)
+    return {"input_cost_per_token": input_cost / 1e6, "output_cost_per_token": output_cost / 1e6}
 
 
 # source: https://www.kluster.ai/#pricing
