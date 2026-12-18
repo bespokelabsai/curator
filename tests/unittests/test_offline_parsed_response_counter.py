@@ -1,4 +1,5 @@
 import datetime
+import json
 
 from bespokelabs.curator.request_processor.offline.base_offline_request_processor import BaseOfflineRequestProcessor
 from bespokelabs.curator.status_tracker.offline_status_tracker import OfflineStatusTracker
@@ -50,19 +51,25 @@ def _run(tmp_path, parsed, completed_parsed_responses=0):
     return processor, response_file
 
 
+def _saved_parsed(response_file):
+    return [json.loads(line)["parsed_response_message"] for line in response_file.read_text().splitlines()]
+
+
 def test_one_parsed_row_per_response_streams_contiguous_indices(tmp_path):
     processor, response_file = _run(tmp_path, [[{"a": i}] for i in range(4)])
 
     assert processor.viewer_client.indices == [0, 1, 2, 3]
     assert processor.tracker.num_parsed_responses == 4
-    assert len(response_file.read_text().splitlines()) == 4
+    assert _saved_parsed(response_file) == [[{"a": i}] for i in range(4)]
 
 
 def test_variable_length_parsed_rows_advance_by_row_count(tmp_path):
-    processor, _ = _run(tmp_path, [[{"a": 0}, {"a": 1}, {"a": 2}], [{"a": 3}], [{"a": 4}, {"a": 5}]])
+    parsed = [[{"a": 0}, {"a": 1}, {"a": 2}], [{"a": 3}], [{"a": 4}, {"a": 5}]]
+    processor, response_file = _run(tmp_path, parsed)
 
     assert processor.viewer_client.indices == [0, 3, 4]
     assert processor.tracker.num_parsed_responses == 6
+    assert _saved_parsed(response_file) == parsed
 
 
 def test_unparsed_and_filtered_responses_are_saved_but_not_streamed(tmp_path):
@@ -70,7 +77,7 @@ def test_unparsed_and_filtered_responses_are_saved_but_not_streamed(tmp_path):
 
     assert processor.viewer_client.indices == [0, 1]
     assert processor.tracker.num_parsed_responses == 2
-    assert len(response_file.read_text().splitlines()) == 4
+    assert _saved_parsed(response_file) == [[{"a": 0}], None, [], [{"a": 1}]]
 
 
 def test_resumed_run_continues_from_cached_count(tmp_path):
