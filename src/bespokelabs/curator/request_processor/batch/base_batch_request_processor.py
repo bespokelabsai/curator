@@ -327,18 +327,17 @@ class BaseBatchRequestProcessor(BaseRequestProcessor):
         else:
             from bespokelabs.curator.cost import external_model_cost
 
-            self.tracker.input_cost_per_million = (
-                external_model_cost(self.prompt_formatter.model_name, provider=self.compatible_provider, completion_window=self.config.completion_window)[
-                    "input_cost_per_token"
-                ]
-                * 1_000_000
+            cost_info = external_model_cost(
+                self.prompt_formatter.model_name,
+                provider=self.compatible_provider,
+                completion_window=self.config.completion_window,
             )
-            self.tracker.output_cost_per_million = (
-                external_model_cost(self.prompt_formatter.model_name, provider=self.compatible_provider, completion_window=self.config.completion_window)[
-                    "output_cost_per_token"
-                ]
-                * 1_000_000
-            )
+            input_cost = cost_info["input_cost_per_token"]
+            output_cost = cost_info["output_cost_per_token"]
+            if input_cost is not None:
+                self.tracker.input_cost_per_million = input_cost * 1_000_000
+            if output_cost is not None:
+                self.tracker.output_cost_per_million = output_cost * 1_000_000
 
         # Start the tracker with the console from constructor
         self.tracker.start_tracker(self._tracker_console)
@@ -421,7 +420,7 @@ class BaseBatchRequestProcessor(BaseRequestProcessor):
             logger.warning(f"Batch {request_file} has no requests to submit.")
             return
         batch = await self.submit_batch(requests, metadata)
-        batch.attempts_left = attempts_left or self.config.max_retries
+        batch.attempts_left = self.config.max_retries if attempts_left is None else attempts_left
         self.tracker.mark_as_submitted(batch, len(requests))
         await self.update_batch_objects_file()
         return batch
