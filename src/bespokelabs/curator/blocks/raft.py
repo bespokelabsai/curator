@@ -166,7 +166,7 @@ class _RaftAnswer(curator.LLM):
             documents, shuffled_indices = zip(*pairs) if pairs else ([], [])
             documents, shuffled_indices = list(documents), list(shuffled_indices)
 
-            oracle_index = shuffled_indices[0]  # Track where oracle ended up
+            oracle_index = shuffled_indices.index(0)  # New position of the oracle, which started at index 0
 
         else:
             # Select distractors only (oracle + 1 to replace oracle)
