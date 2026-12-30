@@ -234,6 +234,10 @@ class BaseOnlineRequestProcessor(BaseRequestProcessor, ABC):
         """
         pass
 
+    def estimate_request_tokens(self, request: GenericRequest) -> _TokenUsage:
+        """Estimate a row's token usage for initial dispatch and retries."""
+        return self.estimate_total_tokens(request.messages)
+
     @abstractmethod
     def estimate_output_tokens(self) -> int:
         """Estimate output tokens for a request.
@@ -285,6 +289,8 @@ class BaseOnlineRequestProcessor(BaseRequestProcessor, ABC):
             max_requests_per_minute=max_requests_per_minute,
             max_tokens_per_minute=max_tokens_per_minute,
             compatible_provider=self.compatible_provider,
+            input_cost_per_million=self.config.in_mtok_cost,
+            output_cost_per_million=self.config.out_mtok_cost,
             viewer_client=self._viewer_client,
             model=self.prompt_formatter.model_name,
             total_requests=self.total_requests,
@@ -380,7 +386,7 @@ class BaseOnlineRequestProcessor(BaseRequestProcessor, ABC):
                     )
 
                     if status_tracker.max_tokens_per_minute is not None:
-                        token_estimate = self.estimate_total_tokens(request.generic_request.messages)
+                        token_estimate = self.estimate_request_tokens(request.generic_request)
                     else:
                         token_estimate = _TokenUsage()  # Empty
 
@@ -420,7 +426,7 @@ class BaseOnlineRequestProcessor(BaseRequestProcessor, ABC):
                         await self._semaphore.acquire()
                     retry_request = await queue_of_requests_to_retry.get()
                     if status_tracker.max_tokens_per_minute is not None:
-                        token_estimate = self.estimate_total_tokens(retry_request.generic_request.messages)
+                        token_estimate = self.estimate_request_tokens(retry_request.generic_request)
                     else:
                         token_estimate = _TokenUsage()  # Empty
 
@@ -499,7 +505,7 @@ class BaseOnlineRequestProcessor(BaseRequestProcessor, ABC):
         try:
             # Estimate tokens before making request
             generic_response = None
-            token_estimate: _TokenUsage = blocked_capacity or self.estimate_total_tokens(request.generic_request.messages)
+            token_estimate: _TokenUsage = blocked_capacity or self.estimate_request_tokens(request.generic_request)
 
             # Add new estimate to projection (pre_request=True indicates new estimate)
             status_tracker.update_cost_projection(token_estimate, pre_request=True)

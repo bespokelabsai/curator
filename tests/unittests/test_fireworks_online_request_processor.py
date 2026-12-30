@@ -14,6 +14,7 @@ from bespokelabs.curator.types.token_usage import _TokenUsage
 @pytest.fixture(autouse=True)
 def offline(monkeypatch):
     monkeypatch.setenv("FIREWORKS_API_KEY", "fw-key")
+    monkeypatch.delenv("FIREWORKS_AI_API_KEY", raising=False)
     monkeypatch.setenv("OPENAI_BASE_URL", "https://other.invalid")
     monkeypatch.setenv("OPENAI_API_KEY", "other-key")
     monkeypatch.setattr(FireworksOnlineRequestProcessor, "get_token_encoding", lambda self: Mock(encode=lambda value, **kwargs: list(value)))
@@ -117,3 +118,91 @@ async def test_fireworks_pricing(monkeypatch):
     processor = LLM(model_name="test", backend="fireworks")._request_processor
     response = await processor.call_single_request(api_request(processor), session_returning(200, {}), OnlineStatusTracker())
     assert response.response_cost == pytest.approx(6e-6)
+
+
+def test_legacy_credential_precedence(monkeypatch):
+    monkeypatch.setenv("FIREWORKS_AI_API_KEY", "legacy")
+    assert LLM("fireworks_ai/test")._request_processor.api_key == "fw-key"
+    monkeypatch.delenv("FIREWORKS_API_KEY")
+    assert LLM("fireworks_ai/test")._request_processor.api_key == "legacy"
+    assert LLM("fireworks_ai/test", backend_params={"api_key": "explicit"})._request_processor.api_key == "explicit"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry_after,expected", [("7", 7.0), ("malformed", 4.5), (None, 4.5)])
+async def test_overload_cooldown(monkeypatch, retry_after, expected):
+    processor = LLM("fireworks/test", backend_params={"seconds_to_pause_on_rate_limit": 2, "max_retries": 2})._request_processor
+    tracker = OnlineStatusTracker()
+    clock = Mock(monotonic=Mock(return_value=10))
+    monkeypatch.setattr("bespokelabs.curator.request_processor.online.fireworks_online_request_processor.time", clock)
+    monkeypatch.setattr("bespokelabs.curator.request_processor.online.fireworks_online_request_processor.random.random", lambda: 0.5)
+    session = session_returning(503, {"Retry-After": retry_after} if retry_after else {})
+    with pytest.raises(RuntimeError, match="503"):
+        await processor.call_single_request(api_request(processor), session, tracker)
+    assert tracker.num_rate_limit_errors == 0
+    assert processor._retry_at == 10 + expected
+    sleep = AsyncMock()
+    monkeypatch.setattr("bespokelabs.curator.request_processor.online.fireworks_online_request_processor.asyncio.sleep", sleep)
+    clock.monotonic.side_effect = [10, 10 + expected]
+    await processor.cool_down_if_rate_limit_error(tracker)
+    sleep.assert_awaited_once_with(expected)
+
+
+def test_row_output_estimate_overrides_global_limit():
+    processor = LLM("fireworks/test", generation_params={"max_tokens": 1})._request_processor
+    processor._add_output_token_moving_window(2000)
+    row = api_request(processor).generic_request
+    assert processor.estimate_request_tokens(row).output == 1
+    row.generation_params["max_tokens"] = 4096
+    estimate = processor.estimate_request_tokens(row)
+    assert estimate.output == 4096
+    assert estimate.total == estimate.input + 4096
+    row.generation_params["max_tokens"] = 2
+    assert processor.estimate_request_tokens(row).output == 2
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_fireworks_cost_projection_matches_completion(monkeypatch, manual):
+    import litellm
+
+    key = "fireworks_ai/accounts/fireworks/models/projection"
+    monkeypatch.setitem(litellm.model_cost, key, {"input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6, "litellm_provider": "fireworks_ai"})
+    params = {"in_mtok_cost": 3, "out_mtok_cost": 4} if manual else {}
+    llm = LLM("fireworks/projection", backend_params=params)
+    processor = llm._request_processor
+    processor.prompt_formatter = llm.prompt_formatter
+    processor.total_requests = 2
+    processor.requests_to_responses([])
+    tracker = processor.tracker
+    expected = (3, 4) if manual else (1, 2)
+    assert (tracker.input_cost_per_million, tracker.output_cost_per_million) == expected
+    projection = tracker.estimate_request_cost(10, 7)
+    actual = processor.completion_cost({"usage": {"prompt_tokens": 10, "completion_tokens": 7}})
+    assert actual == pytest.approx(projection)
+    assert actual == pytest.approx((10 * expected[0] + 7 * expected[1]) / 1e6)
+
+
+def test_unknown_model_uses_fallback_without_reporting_zero(monkeypatch):
+    import litellm
+
+    from bespokelabs.curator.types.curator_response import CostInfo
+
+    fallback = Mock(return_value=(0.0, 0.0))
+    monkeypatch.setattr(litellm, "cost_per_token", fallback)
+    processor = LLM("fireworks/no-price-known")._request_processor
+    tracker = OnlineStatusTracker(model=processor.config.model, compatible_provider="fireworks")
+    fallback.assert_called_with(model=processor.config.model, custom_llm_provider="fireworks_ai", prompt_tokens=1, completion_tokens=1)
+    response = {"usage": {"prompt_tokens": 10, "completion_tokens": 7}}
+    assert processor.completion_cost(response) is None
+    tracker.update_cost_projection(_TokenUsage(input=10, output=7), pre_request=True)
+    assert tracker.estimate_request_cost(10, 7) is None
+    assert tracker.total_cost is None and tracker.projected_remaining_cost is None
+    assert tracker.cost_info()["total_cost_milli_dollars"] is None
+    assert tracker._format_cost() == "N/A"
+    costs = CostInfo(total_cost=1)
+    costs.add(CostInfo(total_cost=None, projected_remaining_cost=None))
+    assert costs.total_cost is None and costs.projected_remaining_cost is None
+
+    fallback.return_value = (1e-6, 2e-6)
+    processor = LLM("fireworks/model-9b")._request_processor
+    assert processor.completion_cost(response) == pytest.approx(24e-6)

@@ -4,7 +4,7 @@ import math
 import re
 import time
 from collections.abc import Callable, Iterable
-from contextlib import ExitStack, closing
+from contextlib import closing
 from typing import Any
 
 from bespokelabs.curator.finetune.config import FireworksTrainerConfig
@@ -38,7 +38,6 @@ class FireworksTrainer(BaseTrainer):
         self._snapshot = None
         self._output_model = None
         self._is_trained = False
-        self._resources = ExitStack()
         self._saved_names = set()
         if self.is_mock:
             logger.warning("No FIREWORKS_API_KEY provided. Running in mock mode.")
@@ -57,7 +56,7 @@ class FireworksTrainer(BaseTrainer):
         """Override this hook to adapt custom rows to chat messages."""
         return self.data_formatter.format_example(row)
 
-    def _connect(self):
+    def _load_dependencies(self):
         self._sdk = _load_sdk()
         if self._tokenizer is None:
             if not self.config.tokenizer_model:
@@ -66,9 +65,8 @@ class FireworksTrainer(BaseTrainer):
 
             self._tokenizer = AutoTokenizer.from_pretrained(self.config.tokenizer_model, trust_remote_code=False)
 
+    def _connect(self):
         self._service = self._sdk.FiretitanServiceClient(api_key=self.config.api_key, base_url=_SERVERLESS_URL)
-        self._resources.callback(self._service.close)
-        self._resources.callback(self._service.delete_training_session)
         self._client = self._service.create_lora_training_client(
             base_model=self.config.qualified_base_model,
             rank=self.config.lora_rank,
@@ -92,8 +90,7 @@ class FireworksTrainer(BaseTrainer):
         """Run supervised fine-tuning on chat rows with assistant-only loss."""
         return self._run(dataset, "sft", self._sft_step)
 
-    def _sft_step(self, batch, step):
-        data = [self._datum(self.format_example(row)) for row in batch]
+    def _sft_step(self, data, step):
         metrics = self._client.forward_backward(data, "cross_entropy").result().metrics
         return metrics["loss:sum"] / metrics["response_tokens"], data
 
@@ -206,6 +203,10 @@ class FireworksTrainer(BaseTrainer):
             self._output_model = f"mock://fireworks/{self.config.display_name}"
         else:
             try:
+                self._load_dependencies()
+                if objective == "sft":
+                    # Complete local validation before allocating a training slot.
+                    rows = [self._datum(self.format_example(row)) for row in rows]
                 self._connect()
                 metadata.update(session_id=self._service.training_session_id, run_id=self._client.run_id)
                 adam = self._sdk.AdamParams(learning_rate=self.config.learning_rate or 1e-4)
@@ -215,7 +216,7 @@ class FireworksTrainer(BaseTrainer):
                         loss, data = train_step(rows[offset : offset + size], len(losses))
                         if not math.isfinite(loss):
                             raise ValueError("Non-finite training loss")
-                        if objective == "rl":
+                        if objective in ("sft", "rl"):
                             self._client.optim_step(adam, grad_accumulation_normalization="num_loss_tokens").result()
                         else:
                             self._client.optim_step(adam).result()
@@ -223,7 +224,15 @@ class FireworksTrainer(BaseTrainer):
                         tokens += sum(len(d.loss_fn_inputs["target_tokens"].data) for d in data)
                 self._snapshot = self._save_snapshot("final")
                 metadata["snapshot"] = self._snapshot
-                self._output_model = self._promote() if self.config.output_model else self._snapshot
+                self._output_model = self._snapshot
+                if self.config.output_model:
+                    try:
+                        self._output_model = self._promote()
+                    except Exception as exc:
+                        raise RuntimeError(
+                            f"Promotion to {self.config.output_model!r} failed. Recover snapshot {self._snapshot!r} "
+                            f"from session {metadata['session_id']!r}, run {metadata['run_id']!r}."
+                        ) from exc
             except BaseException:
                 try:
                     self.close()
@@ -274,11 +283,10 @@ class FireworksTrainer(BaseTrainer):
         """Bind a sampler to the final snapshot without provisioning a deployment."""
         if self.is_mock:
             return None
-        if not self._is_trained or self._service is None:
+        if not self._is_trained or self._client is None:
             raise RuntimeError("Call train() before sampling and keep the session open")
         if self._sampler is None:
             self._sampler = self._service.create_sampling_client(model_path=self._snapshot, tokenizer=self._tokenizer)
-            self._resources.callback(self._sampler.close)
         return self._sampler
 
     def sample(self, prompt: str, sampling_config: SamplingConfig | None = None, system_prompt: str | None = None) -> str:
@@ -302,8 +310,17 @@ class FireworksTrainer(BaseTrainer):
 
     def close(self) -> None:
         """Close samplers and release the serverless training slot."""
-        self._sampler = self._service = self._client = None
-        self._resources.close()
+        self._client = None
+        try:
+            if self._sampler is not None:
+                self._sampler.close()
+                self._sampler = None
+        finally:
+            if self._service is not None:
+                # Keep the live service until deletion succeeds so close() can retry.
+                self._service.delete_training_session()
+                service, self._service = self._service, None
+                service.close()
 
     def __enter__(self):
         """Keep the training session open until context exit."""
@@ -311,7 +328,13 @@ class FireworksTrainer(BaseTrainer):
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         """Release resources even if training or sampling failed."""
-        self.close()
+        if exc_type is None:
+            self.close()
+        else:
+            try:
+                self.close()
+            except Exception:
+                logger.exception("Failed to release the Fireworks session during exception handling")
 
     def __repr__(self):
         """Describe the current training run."""

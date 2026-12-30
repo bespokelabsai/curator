@@ -26,7 +26,7 @@ class FireworksOnlineRequestProcessor(OpenAIOnlineRequestProcessor):
 
     def __init__(self, config: OnlineRequestProcessorConfig):
         """Use Fireworks credentials exclusively, including when OpenAI is configured."""
-        config.api_key = config.api_key or os.getenv("FIREWORKS_API_KEY")
+        config.api_key = config.api_key or os.getenv("FIREWORKS_API_KEY") or os.getenv("FIREWORKS_AI_API_KEY")
         if not config.api_key:
             raise ValueError("Set FIREWORKS_API_KEY or pass api_key in backend_params")
         config.base_url = config.base_url or _BASE_URL
@@ -62,6 +62,14 @@ class FireworksOnlineRequestProcessor(OpenAIOnlineRequestProcessor):
         """Reserve a rolling completion estimate bounded by the requested length."""
         return min(self.config.generation_params.get("max_tokens") or 4096, int(self._output_tokens_moving_average()) or 512)
 
+    def estimate_request_tokens(self, request):
+        """Reserve the row's actual output limit when it overrides the global estimate."""
+        estimate = self.estimate_total_tokens(request.messages)
+        limit = request.generation_params.get("max_tokens")
+        if limit is None:
+            return estimate
+        return _TokenUsage(input=estimate.input, output=limit)
+
     def _token_limits(self):
         # Assume a cold cache. Limits can arrive independently on different responses.
         prompt = [self._limits[key] for key in ("prompt", "uncached-prompt", "cache-adjusted-prompt") if key in self._limits]
@@ -89,9 +97,7 @@ class FireworksOnlineRequestProcessor(OpenAIOnlineRequestProcessor):
             self.url, headers={"Authorization": f"Bearer {self.api_key}"}, json=request.api_specific_request, timeout=self.config.request_timeout
         ) as response:
             self._update_limits(response.headers, status_tracker)
-            if response.status == 429:
-                status_tracker.num_rate_limit_errors += 1
-                status_tracker.time_of_last_rate_limit_error = time.time()
+            if response.status in (429, 503):
                 try:
                     delay = float(response.headers.get("Retry-After", ""))
                     if delay < 0 or not math.isfinite(delay):
@@ -100,7 +106,10 @@ class FireworksOnlineRequestProcessor(OpenAIOnlineRequestProcessor):
                     attempt = self.config.max_retries - request.attempts_left
                     delay = min(60, self.config.seconds_to_pause_on_rate_limit * 2 ** min(attempt, 6)) + random.random()
                 self._retry_at = max(self._retry_at, time.monotonic() + delay)
-                raise RateLimitError(f"Fireworks API error 429: {await response.text()}")
+                if response.status == 429:
+                    status_tracker.num_rate_limit_errors += 1
+                    status_tracker.time_of_last_rate_limit_error = time.time()
+                    raise RateLimitError(f"Fireworks API error 429: {await response.text()}")
             if response.status != 200:
                 raise RuntimeError(f"Fireworks API error {response.status}: {await response.text()}")
             return await response.json()

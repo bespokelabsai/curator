@@ -25,19 +25,44 @@ class FireworksDataFormatter(DataFormatter):
         if re.search(r"{%-?\s*generation\b", template):
             encoded = tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=False, return_dict=True, return_assistant_tokens_mask=True)
             tokens, weights = encoded["input_ids"], encoded["assistant_masks"]
+        elif any(message["role"] == "assistant" for message in messages[:-1]):
+            tokens, weights = self._multi_turn_tokens(messages, tokenizer)
         else:
             tokens = tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=False, return_dict=False)
-            weights = [0] * len(tokens)
-            for index, message in enumerate(messages):
-                if message["role"] != "assistant":
-                    continue
-                prefix = self.prompt_tokens(messages[:index], tokenizer)
-                turn = tokenizer.apply_chat_template(messages[: index + 1], tokenize=True, add_generation_prompt=False, return_dict=False)
-                if turn[: len(prefix)] != prefix or tokens[: len(turn)] != turn:
-                    raise ValueError("Chat template does not provide reliable assistant boundaries. Use a template with generation blocks.")
-                weights[len(prefix) : len(turn)] = [1] * (len(turn) - len(prefix))
+            prefix = self.prompt_tokens(messages[:-1], tokenizer)
+            if tokens[: len(prefix)] != prefix:
+                raise ValueError("Chat template does not provide reliable assistant boundaries. Use a template with generation blocks.")
+            weights = [0] * len(prefix) + [1] * (len(tokens) - len(prefix))
         if len(tokens) != len(weights) or not any(weights[1:]):
             raise ValueError("Tokenizer produced an invalid or empty assistant mask")
+        return tokens, weights
+
+    @staticmethod
+    def _multi_turn_tokens(messages, tokenizer):
+        # Reasoning templates may render an assistant differently once a later
+        # user turn exists. Locate the content in the complete conversation.
+        rendered = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
+        encoded = tokenizer(rendered, add_special_tokens=False, return_offsets_mapping=True)
+        tokens = encoded["input_ids"]
+        weights = [0] * len(tokens)
+        marker = "__curator_assistant_content__"
+        while marker in rendered:
+            marker += "_"
+        for index, message in enumerate(messages):
+            if message["role"] != "assistant" or not message["content"].strip():
+                continue
+            probe = messages.copy()
+            probe[index] = {**message, "content": marker}
+            marked = tokenizer.apply_chat_template(probe, tokenize=False, add_generation_prompt=False)
+            before, separator, after = marked.partition(marker)
+            start, end = len(before), len(rendered) - len(after)
+            if not separator or not rendered.startswith(before) or not rendered.endswith(after) or start >= end:
+                raise ValueError("Cannot identify assistant boundaries in the full conversation")
+            for i, (left, right) in enumerate(encoded["offset_mapping"]):
+                if left < end and right > start:
+                    weights[i] = 1
+                elif left == end and tokens[i] == tokenizer.eos_token_id:
+                    weights[i] = 1
         return tokens, weights
 
     def example_to_dict(self, example: TrainingExample) -> Dict[str, Any]:

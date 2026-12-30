@@ -164,6 +164,7 @@ def test_serverless_loop_and_sampling(trainer, sdk, sample_data):
         assert data[0].loss_fn_inputs["target_tokens"].data == [2, 3, 4]
         assert data[0].loss_fn_inputs["weights"].data == [0, 1, 1]
         assert client.optim_step.return_value.result.call_count == 4
+        assert all(call.kwargs["grad_accumulation_normalization"] == "num_loss_tokens" for call in client.optim_step.call_args_list)
         assert client.optim_step.call_args.args[0].learning_rate == 0.0002
         assert trainer.sample("hello", SamplingConfig(stop_sequences=["stop"]), system_prompt="system") == "8"
         sampler = service.create_sampling_client.return_value
@@ -235,6 +236,7 @@ def test_dpo(trainer, sdk):
     assert data[0].loss_fn_inputs["weights"].data == pytest.approx([0, 0.05, 0.05])
     assert data[1].loss_fn_inputs["weights"].data == pytest.approx([0, -0.05, -0.05])
     reference.optim_step.assert_not_called()
+    assert "grad_accumulation_normalization" not in policy.optim_step.call_args.kwargs
 
 
 def test_rl(trainer, sdk):
@@ -270,10 +272,10 @@ def test_installed_sdk_types(monkeypatch, sample_data):
 def test_template_without_generation_blocks(trainer, sample_data):
     tokenizer = Mock()
     tokenizer.get_chat_template.return_value = "simple chat template"
-    tokenizer.apply_chat_template.side_effect = [[1, 2, 3, 4], [1, 2], [1, 2, 3, 4]]
+    tokenizer.apply_chat_template.side_effect = [[1, 2, 3, 4], [1, 2]]
     example = trainer.format_example(sample_data[0])
     assert trainer.data_formatter.training_tokens(example, tokenizer) == ([1, 2, 3, 4], [0, 0, 1, 1])
-    tokenizer.apply_chat_template.side_effect = [[1, 2, 3, 4], [1, 7], [1, 2, 3, 4]]
+    tokenizer.apply_chat_template.side_effect = [[1, 2, 3, 4], [1, 7]]
     with pytest.raises(ValueError, match="boundaries"):
         trainer.data_formatter.training_tokens(example, tokenizer)
 
@@ -286,3 +288,64 @@ def test_initialization_error_never_becomes_mock(trainer, sdk, sample_data):
     assert not trainer.is_mock
     service.delete_training_session.assert_called_once()
     service.close.assert_called_once()
+
+
+def test_validate_entire_sft_dataset_before_connecting(trainer, sdk, sample_data):
+    sample_data[-1] = {"messages": [{"role": "user", "content": "missing answer"}]}
+    with pytest.raises(ValueError, match="assistant"):
+        trainer.train(sample_data)
+    sdk.FiretitanServiceClient.assert_not_called()
+
+
+def test_retry_session_cleanup(trainer, sdk, sample_data):
+    service = sdk.FiretitanServiceClient.return_value
+    service.delete_training_session.side_effect = [RuntimeError("unavailable"), None]
+    with pytest.raises(RuntimeError, match="unavailable"), trainer:
+        trainer.train(sample_data)
+        trainer.sample("hello")
+    service.close.assert_not_called()
+    with pytest.raises(RuntimeError, match="session open"):
+        trainer.sample("after")
+    trainer.close()
+    trainer.close()
+    assert service.delete_training_session.call_count == 2
+    service.close.assert_called_once()
+    service.create_sampling_client.return_value.close.assert_called_once()
+
+
+def test_failed_promotion_retains_snapshot_and_identifiers(trainer, sdk, sample_data):
+    trainer.config.output_model = "already-used"
+    control = sdk.FireworksClient.return_value
+    control.list_training_session_checkpoints.return_value = [{"promotable": True, "checkpointName": "run-id-final-abcd", "name": "target"}]
+    control.promote_session_checkpoint.side_effect = ValueError("name taken")
+    with pytest.raises(RuntimeError, match="snapshot.*ts-1.*run-id") as error:
+        trainer.train(sample_data)
+    assert isinstance(error.value.__cause__, ValueError)
+    assert trainer.output_model == "snapshot"
+    sdk.FiretitanServiceClient.return_value.delete_training_session.assert_called_once()
+
+
+def test_multiturn_reasoning_template_preserves_historical_answers(trainer):
+    class ReasoningTokenizer:
+        eos_token_id = ord("|")
+
+        def get_chat_template(self):
+            return "no generation blocks"
+
+        def apply_chat_template(self, messages, *, tokenize, add_generation_prompt):
+            assert len(messages) == 4 and not tokenize and not add_generation_prompt
+            return "".join(m["role"] + ":" + ("<think></think>" if i == 3 else "") + m["content"] + "|" for i, m in enumerate(messages))
+
+        def __call__(self, text, *, add_special_tokens, return_offsets_mapping):
+            return {"input_ids": list(map(ord, text)), "offset_mapping": [(i, i + 1) for i in range(len(text))]}
+
+    example = TrainingExample.from_dict_messages(
+        [
+            {"role": "user", "content": "same"},
+            {"role": "assistant", "content": "same"},
+            {"role": "user", "content": "next"},
+            {"role": "assistant", "content": "final"},
+        ]
+    )
+    tokens, mask = trainer.data_formatter.training_tokens(example, ReasoningTokenizer())
+    assert "".join(chr(t) for t, w in zip(tokens, mask, strict=True) if w) == "same|final|"

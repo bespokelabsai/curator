@@ -38,10 +38,10 @@ class TokenUsage:
 class CostInfo:
     """Cost information."""
 
-    total_cost: float = 0.0
+    total_cost: Optional[float] = 0.0
     input_cost_per_million: Optional[float] = None
     output_cost_per_million: Optional[float] = None
-    projected_remaining_cost: float = 0.0
+    projected_remaining_cost: Optional[float] = 0.0
 
     def add(self, other: "CostInfo"):
         """Add cost information from another CostInfo instance.
@@ -53,13 +53,19 @@ class CostInfo:
         Args:
             other (CostInfo): Another CostInfo instance whose values will be added.
         """
-        self.total_cost += other.total_cost
+        if self.total_cost is None or other.total_cost is None:
+            self.total_cost = None
+        else:
+            self.total_cost += other.total_cost
         if self.input_cost_per_million and other.input_cost_per_million:
             self.input_cost_per_million += other.input_cost_per_million
         if self.output_cost_per_million and other.output_cost_per_million:
             self.output_cost_per_million += other.output_cost_per_million
 
-        self.projected_remaining_cost += other.projected_remaining_cost
+        if self.projected_remaining_cost is None or other.projected_remaining_cost is None:
+            self.projected_remaining_cost = None
+        else:
+            self.projected_remaining_cost += other.projected_remaining_cost
 
 
 @dataclass

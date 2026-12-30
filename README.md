@@ -394,7 +394,9 @@ See the full [poem fine-tuning example](examples/poem_finetuning_example.py) for
 
 ## 🎆 Fireworks inference and serverless training
 
-Use `backend="fireworks"` with a short model ID, or pass a full `accounts/fireworks/models/...` ID for automatic routing. Inference uses Curator's standard installation. Set `FIREWORKS_API_KEY` in your environment. The [distillation example](examples/fireworks/distillation.py) generates chat rows with a teacher, trains a smaller student, and samples its answers.
+Use `backend="fireworks"` with a short model ID, or pass a full `accounts/fireworks/models/...` ID for automatic routing. Inference uses Curator's standard installation. Set `FIREWORKS_API_KEY` in your environment. Inference also accepts `FIREWORKS_AI_API_KEY` as a fallback. The [distillation example](examples/fireworks/distillation.py) generates chat rows with a teacher, trains a smaller student, and samples its answers.
+
+Curator estimates inference costs using LiteLLM's Fireworks rates. When no rate is available, the display shows `N/A` and the returned cost is `None`. To supply your own rates per million tokens, set `in_mtok_cost` and `out_mtok_cost` in `backend_params`.
 
 For training, install the optional Fireworks SDK and tokenizer dependencies on Python 3.11+.
 
@@ -437,9 +439,9 @@ with curator.FireworksTrainer(config) as trainer:
 
 ### Migrating from managed fine-tuning
 
-Pass chat rows directly to the trainer. Curator tokenizes locally and sends batches to the Training API. `batch_size` now counts rows per optimizer step (default 4), and the default learning rate is `1e-4`. Remove managed-job polling, early stopping, account and deployment settings. Full-parameter training is unavailable on serverless.
+Pass chat rows directly to the trainer. Curator prepares and validates all SFT examples locally before opening a training session, then sends batches to the Training API. `batch_size` now counts rows per optimizer step (default 4), and the default learning rate is `1e-4`. Remove managed-job polling, early stopping, account and deployment settings. Full-parameter training is unavailable on serverless.
 
-By default, `weights_name` identifies a sampler snapshot. To promote it to a Fireworks model, set `output_model` to a short model ID. Sampling uses the snapshot in either case. Use a context manager to release the training slot and sampler. No dedicated deployment is created.
+By default, `weights_name` identifies a sampler snapshot. To promote it to a Fireworks model, set `output_model` to a short model ID. Sampling uses the snapshot in either case. Use a context manager to release the training slot and sampler. If session deletion fails, call `trainer.close()` again to retry. If promotion fails, `trainer.output_model` retains the snapshot path and the exception includes the session and run IDs.
 
 For large generation datasets, pass the rows to `LLM` in online mode. Curator learns [Fireworks token limits](https://docs.fireworks.ai/serverless/rate-limits) from responses and honors `Retry-After`. Override limits with `max_input_tokens_per_minute`, `max_output_tokens_per_minute`, or a combined `max_tokens_per_minute` in `backend_params`. Fireworks has [paused the Batch API](https://docs.fireworks.ai/guides/batch-inference), so `batch=True` raises an error before submission.
 
