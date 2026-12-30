@@ -1,33 +1,4 @@
-"""Basic FireworksTrainer example: managed supervised fine-tuning on Fireworks AI.
-
-This example demonstrates:
-1. Creating training data in chat format
-2. Configuring FireworksTrainer (base model + LoRA settings)
-3. Running a managed supervised fine-tuning (SFT) job
-4. Deploying the fine-tuned model and sampling from it
-
-Fireworks runs fine-tuning as a managed, server-side job. Compared to the Tinker
-example, there is no client-side training loop: the dataset is uploaded, an SFT job
-is submitted, and Fireworks trains the model for you.
-
-Notes:
-- Fireworks requires at least 3 training examples.
-- Fine-tuned LoRA models cannot be served serverlessly, so `sample()` provisions an
-  on-demand deployment (which costs GPU time and takes a few minutes to spin up).
-  Call `trainer.close()` (or use the trainer as a context manager) to tear it down
-  when finished, so you don't leak a billable deployment.
-- Running real training requires a Fireworks account with training quota
-  (Tier 2 / credits). Without the SDK or an API key, this runs in mock mode.
-
-Usage:
-    # Mock mode (no API key / SDK required)
-    poetry run python examples/fireworks/basic_example.py
-
-    # Real fine-tuning (fireworks-ai is an optional add-on installed separately)
-    pip install fireworks-ai
-    export FIREWORKS_API_KEY="fw_..."
-    poetry run python examples/fireworks/basic_example.py
-"""
+"""Serverless Fireworks SFT. Set FIREWORKS_API_KEY for real training or omit it for an offline example."""
 
 from bespokelabs.curator import FireworksTrainer, FireworksTrainerConfig
 
@@ -63,64 +34,20 @@ def get_training_data() -> list[dict]:
 
 
 def main():
-    """Run the basic FireworksTrainer example."""
-    print("=" * 60)
-    print("Basic FireworksTrainer Example")
-    print("=" * 60)
-
-    print("\n[Step 1] Preparing training data...")
-    training_data = get_training_data()
-    print(f"  Training examples: {len(training_data)}")
-
-    print("\n[Step 2] Configuring FireworksTrainer...")
+    """Train and sample from a serverless LoRA snapshot."""
     config = FireworksTrainerConfig(
-        base_model="qwen3-4b",  # smallest fine-tunable Fireworks model
-        # Fireworks packs examples into batches by token count, so a SMALL dataset can
-        # be a single batch (one optimizer step) per epoch. With few examples, use many
-        # epochs so the LoRA gets enough gradient steps to actually learn.
-        epochs=30,
-        lora_rank=16,
-        learning_rate=3e-4,  # or omit to let Fireworks auto-select
-        display_name="curator-basic-demo",
-        output_model="curator-basic-demo",
+        base_model="qwen3p6-35b-a3b",
+        tokenizer_model="Qwen/Qwen3.6-35B-A3B",
+        epochs=1,
+        batch_size=4,
+        lora_rank=8,
     )
-    print(f"  Base Model: {config.qualified_base_model}")
-    print(f"  Epochs: {config.epochs}")
-    print(f"  LoRA Rank: {config.lora_rank}")
-
-    print("\n[Step 3] Running supervised fine-tuning...")
-    trainer = FireworksTrainer(config)
-    result = trainer.train(training_data)
-
-    print("\n" + "=" * 60)
-    print("Fine-tuning Complete!")
-    print("=" * 60)
-    print(f"  Output Model: {result.weights_name}")
-    print(f"  Samples Processed: {result.samples_processed}")
-    print(f"  Total Time: {result.total_time:.2f}s")
-    if result.loss_history:
-        print(f"  Final Loss: {result.final_loss:.4f}")
-    print(f"  Job: {result.metadata.get('job_url')}")
-
-    print("\n[Step 4] Sampling from the fine-tuned model...")
-    print("  (this deploys the model on-demand; first call may take a few minutes)")
-    test_prompts = [
-        "What is the capital of Japan?",
-        "Who discovered gravity?",
-    ]
-    for prompt in test_prompts:
-        print(f"\n  User: {prompt}")
-        response = trainer.sample(prompt)
-        print(f"  Assistant: {response}")
-
-    print("\n[Step 5] Cleaning up the deployment...")
-    trainer.close()
-
-    print("\n" + "=" * 60)
-    print("Example Complete!")
-    print("=" * 60)
-    return trainer
+    with FireworksTrainer(config) as trainer:
+        result = trainer.train(get_training_data())
+        print(f"Snapshot: {result.weights_name}")
+        print(f"Steps: {result.total_steps}, samples: {result.samples_processed}")
+        print(trainer.sample("What is the capital of Japan?"))
 
 
 if __name__ == "__main__":
-    trainer = main()
+    main()

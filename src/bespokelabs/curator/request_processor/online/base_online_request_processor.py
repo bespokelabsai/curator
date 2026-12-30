@@ -32,6 +32,10 @@ from bespokelabs.curator.types.token_usage import _TokenUsage
 _MAX_OUTPUT_MVA_WINDOW = 50
 
 
+class RateLimitError(RuntimeError):
+    """A response already counted against the provider's rate limit errors."""
+
+
 @dataclass
 class APIRequest:
     """Stores an API request's inputs, outputs, and other metadata.
@@ -411,10 +415,9 @@ class BaseOnlineRequestProcessor(BaseRequestProcessor, ABC):
             pending_retries = set()
             while not queue_of_requests_to_retry.empty() or pending_retries:
                 # Process new items from the queue if we have capacity
-                if self._semaphore:
-                    await self._semaphore.acquire()
-
                 if not queue_of_requests_to_retry.empty():
+                    if self._semaphore:
+                        await self._semaphore.acquire()
                     retry_request = await queue_of_requests_to_retry.get()
                     if status_tracker.max_tokens_per_minute is not None:
                         token_estimate = self.estimate_total_tokens(retry_request.generic_request.messages)
@@ -524,7 +527,8 @@ class BaseOnlineRequestProcessor(BaseRequestProcessor, ABC):
             await self._viewer_client.log_cost_projection(status_tracker)
 
         except Exception as e:
-            status_tracker.num_other_errors += 1
+            if not isinstance(e, RateLimitError):
+                status_tracker.num_other_errors += 1
             request.result.append(e)
 
             if generic_response and generic_response.token_usage is not None:

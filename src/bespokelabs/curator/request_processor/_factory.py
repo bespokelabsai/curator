@@ -49,6 +49,9 @@ class _RequestProcessorFactory:
     ) -> str:
         model_name = model_name.lower()
 
+        if model_name.startswith(("accounts/fireworks/models/", "fireworks/", "fireworks_ai/")):
+            return "fireworks"
+
         from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 
         _, provider, _, _ = get_llm_provider(model_name)
@@ -90,8 +93,16 @@ class _RequestProcessorFactory:
         if backend is None:
             backend = cls._determine_backend(model_name, params, response_format, batch)
 
+        if backend == "fireworks" and batch:
+            raise ValueError("The Fireworks Batch API is paused. Use batch=False to run concurrent online requests.")
+
         params["return_completions_object"] = return_completions_object
         config = cls._create_config(params, batch, backend)
+
+        if backend == "fireworks":
+            from bespokelabs.curator.request_processor.online.fireworks_online_request_processor import FireworksOnlineRequestProcessor
+
+            return FireworksOnlineRequestProcessor(config)
 
         if backend == "klusterai" and not batch:
             config.base_url = "https://api.kluster.ai/v1"

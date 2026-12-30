@@ -125,6 +125,16 @@ class _InferenceNetCostProcessor(_LitellmCostProcessor):
         return super().cost(completion_window=completion_window, **kwargs) * times
 
 
+class _FireworksCostProcessor(_LitellmCostProcessor):
+    """Look up Fireworks pricing using LiteLLM's provider-qualified key."""
+
+    def cost(self, *, completion_window="*", **kwargs):
+        model = f"fireworks_ai/{self.config.model}"
+        if self.config.in_mtok_cost is None and model in litellm.model_cost:
+            return litellm.completion_cost(model=model, **kwargs)
+        return super().cost(completion_window=completion_window, **kwargs)
+
+
 class _AzureCostProcessor(_LitellmCostProcessor):
     """Cost processor for Azure OpenAI.
 
@@ -149,6 +159,7 @@ COST_PROCESSOR = defaultdict(lambda: _LitellmCostProcessor)
 COST_PROCESSOR["klusterai"] = _KlusterAICostProcessor
 COST_PROCESSOR["inference.net"] = _InferenceNetCostProcessor
 COST_PROCESSOR["azure"] = _AzureCostProcessor
+COST_PROCESSOR["fireworks"] = _FireworksCostProcessor
 
 
 def cost_processor_factory(backend, config=None, batch=False):

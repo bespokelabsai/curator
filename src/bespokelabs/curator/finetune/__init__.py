@@ -1,7 +1,7 @@
 """Fine-tuning module for curator.
 
 This module provides LoRA-based fine-tuning via the Tinker API (``TinkerTrainer``)
-and managed fine-tuning via the Fireworks AI API (``FireworksTrainer``).
+and serverless LoRA training via the Fireworks Training API (``FireworksTrainer``).
 
 Example usage:
     ```python
