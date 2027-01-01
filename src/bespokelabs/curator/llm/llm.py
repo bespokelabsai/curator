@@ -83,7 +83,7 @@ class LLM:
             response_format: A Pydantic model specifying the
                 response format from the LLM
             batch: Whether to use batch processing
-            backend: The backend to use ("openai", "litellm", or "vllm"). If None, will be auto-determined
+            backend: The backend to use (e.g. "openai", "fireworks", "litellm", or "vllm"). If None, will be auto-determined
             generation_params: Additional parameters to pass to the generation API
             backend_params: Dictionary parameters for request processing
                     - max_retries: The maximum number of retries to use for the LLM
@@ -116,6 +116,11 @@ class LLM:
             system_prompt: The system prompt to use for the LLM
         """
         generation_params = generation_params or {}
+        if backend == "fireworks" or (backend is None and model_name.startswith(("fireworks/", "fireworks_ai/"))):
+            from bespokelabs.curator.request_processor.online.fireworks_online_request_processor import qualify_model
+
+            model_name = qualify_model(model_name)
+            backend = "fireworks"
         self.model_name = model_name
 
         if response_format is not None:

@@ -32,6 +32,14 @@ from bespokelabs.curator.types.token_usage import _TokenUsage
 _MAX_OUTPUT_MVA_WINDOW = 50
 
 
+class RequestRejectedError(RuntimeError):
+    """The provider rejected the request before generating a completion."""
+
+
+class RateLimitError(RequestRejectedError):
+    """A response already counted against the provider's rate limit errors."""
+
+
 @dataclass
 class APIRequest:
     """Stores an API request's inputs, outputs, and other metadata.
@@ -53,6 +61,7 @@ class APIRequest:
     result: list = field(default_factory=list)
     prompt_formatter: PromptFormatter = field(default=None)
     created_at: datetime.datetime = field(default_factory=datetime.datetime.now)
+    refill_at_dispatch: tuple[float, float] = (0.0, 0.0)
 
 
 class BaseOnlineRequestProcessor(BaseRequestProcessor, ABC):
@@ -230,6 +239,10 @@ class BaseOnlineRequestProcessor(BaseRequestProcessor, ABC):
         """
         pass
 
+    def estimate_request_tokens(self, request: GenericRequest) -> _TokenUsage:
+        """Estimate a row's token usage for initial dispatch and retries."""
+        return self.estimate_total_tokens(request.messages)
+
     @abstractmethod
     def estimate_output_tokens(self) -> int:
         """Estimate output tokens for a request.
@@ -281,6 +294,8 @@ class BaseOnlineRequestProcessor(BaseRequestProcessor, ABC):
             max_requests_per_minute=max_requests_per_minute,
             max_tokens_per_minute=max_tokens_per_minute,
             compatible_provider=self.compatible_provider,
+            input_cost_per_million=self.config.in_mtok_cost,
+            output_cost_per_million=self.config.out_mtok_cost,
             viewer_client=self._viewer_client,
             model=self.prompt_formatter.model_name,
             total_requests=self.total_requests,
@@ -376,7 +391,7 @@ class BaseOnlineRequestProcessor(BaseRequestProcessor, ABC):
                     )
 
                     if status_tracker.max_tokens_per_minute is not None:
-                        token_estimate = self.estimate_total_tokens(request.generic_request.messages)
+                        token_estimate = self.estimate_request_tokens(request.generic_request)
                     else:
                         token_estimate = _TokenUsage()  # Empty
 
@@ -388,7 +403,7 @@ class BaseOnlineRequestProcessor(BaseRequestProcessor, ABC):
                     await self.cool_down_if_rate_limit_error(status_tracker)
 
                     # Consume capacity before making request
-                    status_tracker.consume_capacity(token_estimate)
+                    request.refill_at_dispatch = status_tracker.consume_capacity(token_estimate)
                     task = asyncio.create_task(
                         self.handle_single_request_with_retries(
                             request=request,
@@ -411,13 +426,12 @@ class BaseOnlineRequestProcessor(BaseRequestProcessor, ABC):
             pending_retries = set()
             while not queue_of_requests_to_retry.empty() or pending_retries:
                 # Process new items from the queue if we have capacity
-                if self._semaphore:
-                    await self._semaphore.acquire()
-
                 if not queue_of_requests_to_retry.empty():
+                    if self._semaphore:
+                        await self._semaphore.acquire()
                     retry_request = await queue_of_requests_to_retry.get()
                     if status_tracker.max_tokens_per_minute is not None:
-                        token_estimate = self.estimate_total_tokens(retry_request.generic_request.messages)
+                        token_estimate = self.estimate_request_tokens(retry_request.generic_request)
                     else:
                         token_estimate = _TokenUsage()  # Empty
 
@@ -436,7 +450,7 @@ class BaseOnlineRequestProcessor(BaseRequestProcessor, ABC):
                     await self.cool_down_if_rate_limit_error(status_tracker)
 
                     # Consume capacity before making request
-                    status_tracker.consume_capacity(token_estimate)
+                    retry_request.refill_at_dispatch = status_tracker.consume_capacity(token_estimate)
 
                     task = asyncio.create_task(
                         self.handle_single_request_with_retries(
@@ -496,7 +510,7 @@ class BaseOnlineRequestProcessor(BaseRequestProcessor, ABC):
         try:
             # Estimate tokens before making request
             generic_response = None
-            token_estimate: _TokenUsage = blocked_capacity or self.estimate_total_tokens(request.generic_request.messages)
+            token_estimate: _TokenUsage = blocked_capacity or self.estimate_request_tokens(request.generic_request)
 
             # Add new estimate to projection (pre_request=True indicates new estimate)
             status_tracker.update_cost_projection(token_estimate, pre_request=True)
@@ -524,7 +538,10 @@ class BaseOnlineRequestProcessor(BaseRequestProcessor, ABC):
             await self._viewer_client.log_cost_projection(status_tracker)
 
         except Exception as e:
-            status_tracker.num_other_errors += 1
+            if isinstance(e, RequestRejectedError) and blocked_capacity is not None:
+                status_tracker.refund_rejected(blocked_capacity, request.refill_at_dispatch)
+            if not isinstance(e, RateLimitError):
+                status_tracker.num_other_errors += 1
             request.result.append(e)
 
             if generic_response and generic_response.token_usage is not None:
@@ -563,7 +580,7 @@ class BaseOnlineRequestProcessor(BaseRequestProcessor, ABC):
                 status_tracker.num_tasks_failed += 1
             return
         else:
-            self._add_output_token_moving_window(generic_response.token_usage.output)
+            self._add_output_token_moving_window(generic_response.token_usage.output, request.generic_request)
         finally:
             if self._semaphore:
                 self._semaphore.release()
@@ -583,7 +600,7 @@ class BaseOnlineRequestProcessor(BaseRequestProcessor, ABC):
         # Free the extra capacity blocked before request with actual consumed capacity.
         self._free_capacity(status_tracker, used_tokens, blocked_capacity)
 
-    def _add_output_token_moving_window(self, tokens):
+    def _add_output_token_moving_window(self, tokens, request: GenericRequest | None = None):
         self._output_tokens_window.append(tokens)
 
     def _output_tokens_moving_average(self):

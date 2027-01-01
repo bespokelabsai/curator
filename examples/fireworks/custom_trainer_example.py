@@ -53,7 +53,7 @@ class QATrainer(FireworksTrainer):
 
 
 def get_instruction_data() -> list[dict]:
-    """Sample instruction-response dataset (Fireworks requires >= 3 examples)."""
+    """Sample instruction-response dataset."""
     return [
         {
             "instruction": "Summarize in one sentence: Machine learning lets systems learn from experience.",
@@ -84,9 +84,9 @@ def train_instruction_model():
     print("\n" + "-" * 50)
     print("Training InstructionTrainer")
     print("-" * 50)
-    config = FireworksTrainerConfig(base_model="qwen3-4b", epochs=1, lora_rank=8, display_name="curator-instruction-demo")
+    config = FireworksTrainerConfig(base_model="qwen3p6-35b-a3b", tokenizer_model="Qwen/Qwen3.6-35B-A3B", display_name="curator-instruction-demo")
     data = get_instruction_data()
-    # `with` guarantees the on-demand inference deployment is torn down afterward.
+    # `with` guarantees the serverless training slot is released.
     with InstructionTrainer(config) as trainer:
         print(f"Training on {len(data)} instruction-response pairs...")
         result = trainer.train(data)
@@ -101,7 +101,7 @@ def train_qa_model():
     print("\n" + "-" * 50)
     print("Training QATrainer")
     print("-" * 50)
-    config = FireworksTrainerConfig(base_model="qwen3-4b", epochs=1, lora_rank=8, display_name="curator-qa-demo")
+    config = FireworksTrainerConfig(base_model="qwen3p6-35b-a3b", tokenizer_model="Qwen/Qwen3.6-35B-A3B", display_name="curator-qa-demo")
     data = get_qa_data()
     with QATrainer(config) as trainer:
         print(f"Training on {len(data)} Q&A pairs...")

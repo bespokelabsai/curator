@@ -261,6 +261,19 @@ class OpenAIOnlineRequestProcessor(BaseOnlineRequestProcessor, OpenAIRequestMixi
         """Create an OpenAI-specific request from a generic request."""
         return OpenAIRequestMixin.create_api_specific_request_online(self, generic_request)
 
+    async def _fetch_response(self, request, session, status_tracker):
+        request_header = {"Authorization": f"Bearer {self.api_key}"}
+        if "/deployments" in self.url:  # Azure deployment
+            request_header = {"api-key": f"{self.api_key}"}
+        return await fetch_response(
+            session,
+            url=self.url,
+            headers=request_header,
+            payload=request.api_specific_request,
+            timeout=self.config.request_timeout,
+            longlived_response=self._longlived_response,
+        )
+
     async def call_single_request(
         self,
         request: APIRequest,
@@ -277,17 +290,7 @@ class OpenAIOnlineRequestProcessor(BaseOnlineRequestProcessor, OpenAIRequestMixi
         Returns:
             GenericResponse: The response from OpenAI
         """
-        request_header = {"Authorization": f"Bearer {self.api_key}"}
-        if "/deployments" in self.url:  # Azure deployment
-            request_header = {"api-key": f"{self.api_key}"}
-        response = await fetch_response(
-            session,
-            url=self.url,
-            headers=request_header,
-            payload=request.api_specific_request,
-            timeout=self.config.request_timeout,
-            longlived_response=self._longlived_response,
-        )
+        response = await self._fetch_response(request, session, status_tracker)
 
         if response is None:
             raise Exception("Response is empty")

@@ -16,7 +16,7 @@ from rich.table import Table
 from bespokelabs.curator import _CONSOLE
 from bespokelabs.curator.client import Client
 from bespokelabs.curator.constants import PUBLIC_CURATOR_VIEWER_HOME_URL
-from bespokelabs.curator.cost import external_model_cost
+from bespokelabs.curator.cost import external_model_cost, fireworks_prices_per_million
 from bespokelabs.curator.log import USE_RICH_DISPLAY, logger
 from bespokelabs.curator.status_tracker.tqdm_constants.colors import COST, DIM, END, ERROR, HEADER, METRIC, MODEL, SUCCESS, WARNING
 from bespokelabs.curator.telemetry.client import TelemetryEvent, telemetry_client
@@ -71,7 +71,7 @@ class OnlineStatusTracker:
     total_prompt_tokens: int = 0
     total_completion_tokens: int = 0
     total_tokens: int = 0
-    total_cost: float = 0
+    total_cost: Optional[float] = 0
 
     # Cost per million tokens
     input_cost_per_million: Optional[float] = None
@@ -89,12 +89,14 @@ class OnlineStatusTracker:
     max_concurrent_requests_seen: int = 0
 
     # New fields for cost tracking
-    projected_remaining_cost: float = 0.0
+    projected_remaining_cost: Optional[float] = 0.0
     estimated_cost_average: float = 0.0
     num_estimates: int = 0
 
     def __post_init__(self):
         """Post init."""
+        # Cumulative credits issued by the token buckets, independent of spending.
+        self._refilled_input = self._refilled_output = 0.0
         if self.token_limit_strategy == TokenLimitStrategy.combined:
             self.available_token_capacity = t.cast(float, self.available_token_capacity)
         else:
@@ -104,7 +106,14 @@ class OnlineStatusTracker:
                 self.max_tokens_per_minute = _TokenUsage()
 
         # Initialize cost strings
-        if self.model in model_cost:
+        if self.compatible_provider == "fireworks":
+            self.input_cost_per_million, self.output_cost_per_million = fireworks_prices_per_million(
+                self.model, self.input_cost_per_million, self.output_cost_per_million
+            )
+            if self.input_cost_per_million is None or self.output_cost_per_million is None:
+                self.total_cost = self.projected_remaining_cost = None
+                logger.warning("Pricing unavailable for %s. Set in_mtok_cost and out_mtok_cost to estimate Fireworks costs.", self.model)
+        elif self.model in model_cost:
             model_pricing = model_cost[self.model]
             if model_pricing.get("input_cost_per_token") is not None:
                 self.input_cost_per_million = model_pricing.get("input_cost_per_token", 0) * 1_000_000
@@ -233,6 +242,15 @@ class OnlineStatusTracker:
         # Log initial stats
         self._log_stats()
 
+    def _format_cost(self, divisor: float = 1.0, *, projected: bool = False) -> str:
+        if self.total_cost is None:
+            return "N/A"
+        amount = self.total_cost + self.projected_remaining_cost if projected else self.total_cost
+        return f"${amount / divisor:.3f}"
+
+    def _remaining_cost(self) -> str:
+        return "" if self.projected_remaining_cost is None else f"(${self.projected_remaining_cost:.3f} remaining)"
+
     def _update_tqdm_description(self):
         """Update the tqdm description."""
         if not USE_RICH_DISPLAY and self.pbar:
@@ -241,7 +259,7 @@ class OnlineStatusTracker:
                 f"[{SUCCESS}{self.num_tasks_succeeded} succeeded{END} • "
                 f"{WARNING}{self.num_tasks_in_progress} in progress{END} • "
                 f"{ERROR}{self.num_tasks_failed} failed{END} • "
-                f"{COST}${self.total_cost:.3f} spent{END} • "
+                f"{COST}{self._format_cost()} spent{END} • "
                 f"{METRIC}{self.num_tasks_started / max(0.001, (time.time() - self.start_time) / 60):.1f} req/min{END} • "
                 f"{METRIC}{self.num_tasks_succeeded / max(0.001, (time.time() - self.start_time) / 60):.1f} res/min{END}]"
             )
@@ -259,8 +277,6 @@ class OnlineStatusTracker:
             total_tasks = max(1, self.num_tasks_succeeded + self.num_tasks_in_progress)
             avg_prompt = self.total_prompt_tokens / total_tasks
             avg_completion = self.total_completion_tokens / total_tasks
-            projected_total = self.total_cost + self.projected_remaining_cost
-            cost_per_minute = self.total_cost / max(0.01, elapsed_minutes)
 
             # Update TQDM description
             self._update_tqdm_description()
@@ -285,9 +301,9 @@ class OnlineStatusTracker:
                 f"Input TPM: {METRIC}{input_tpm:.0f}{END} • "
                 f"Avg Output: {METRIC}{avg_completion:.0f}{END} • "
                 f"Output TPM: {METRIC}{output_tpm:.0f}{END}\n"
-                f"{HEADER}Cost:{END} Current: {COST}${self.total_cost:.3f}{END} • "
-                f"Est. Total: {COST}${projected_total:.3f}{END} {DIM}(${self.projected_remaining_cost:.3f} remaining){DIM}{END} • "
-                f"Rate: {COST}${cost_per_minute:.3f}/min{END}\n"
+                f"{HEADER}Cost:{END} Current: {COST}{self._format_cost()}{END} • "
+                f"Est. Total: {COST}{self._format_cost(projected=True)}{END} {DIM}{self._remaining_cost()}{DIM}{END} • "
+                f"Rate: {COST}{self._format_cost(max(0.01, elapsed_minutes))}/min{END}\n"
                 f"{HEADER}Rate Limits:{END} RPM: {METRIC}{self.max_requests_per_minute}{END} • "
                 f"TPM: {METRIC}{self.max_tokens_per_minute}{END} • "
                 f"TPM Strategy: {METRIC}{self.token_limit_strategy} token limit{END}\n"
@@ -347,9 +363,6 @@ class OnlineStatusTracker:
         avg_prompt = self.total_prompt_tokens / max(1, self.num_tasks_succeeded)
         avg_completion = self.total_completion_tokens / max(1, self.num_tasks_succeeded)
 
-        # Calculate projected total
-        projected_total = self.total_cost + self.projected_remaining_cost
-
         # Update max concurrent requests seen
         self.max_concurrent_requests_seen = max(self.max_concurrent_requests_seen, self.num_tasks_in_progress)
 
@@ -378,11 +391,11 @@ class OnlineStatusTracker:
             f"[white]•[/white] "
             f"[white]Output TPM:[/white] [blue]{output_tpm:.0f}[/blue]\n"
             f"[bold white]Cost:[/bold white] "
-            f"[white]Current:[/white] [magenta]${self.total_cost:.3f}[/magenta] "
+            f"[white]Current:[/white] [magenta]{self._format_cost()}[/magenta] "
             f"[white]•[/white] "
-            f"[white]Est. Total:[/white] [magenta]${projected_total:.3f}[/magenta] [dim](${self.projected_remaining_cost:.3f} remaining)[/dim] "
+            f"[white]Est. Total:[/white] [magenta]{self._format_cost(projected=True)}[/magenta] [dim]{self._remaining_cost()}[/dim] "
             f"[white]•[/white] "
-            f"[white]Rate:[/white] [magenta]${self.total_cost / max(0.01, elapsed_minutes):.3f}/min[/magenta]\n"
+            f"[white]Rate:[/white] [magenta]{self._format_cost(max(0.01, elapsed_minutes))}/min[/magenta]\n"
             f"[bold white]Rate Limits:[/bold white] "
             f"[white]RPM:[/white] [blue]{self.max_requests_per_minute}[/blue] "
             f"[white]•[/white] "
@@ -425,13 +438,13 @@ class OnlineStatusTracker:
             description=stats_text,
         )
 
-    def update_stats(self, token_usage: _TokenUsage, cost: float):
+    def update_stats(self, token_usage: _TokenUsage, cost: Optional[float]):
         """Update statistics in the tracker with token usage and cost."""
         if token_usage:
             self.total_prompt_tokens += token_usage.input
             self.total_completion_tokens += token_usage.output
             self.total_tokens += token_usage.total
-        if cost:
+        if cost and self.total_cost is not None:
             self.total_cost += cost
 
         self.update_display()
@@ -516,10 +529,10 @@ class OnlineStatusTracker:
             )
         # Cost Statistics
         table.add_row("Costs", "", style="bold magenta")
-        table.add_row("Total Cost", f"[red]${self.total_cost:.3f}[/red]")
+        table.add_row("Total Cost", f"[red]{self._format_cost()}[/red]")
         table.add_row(
             "Average Cost per Request",
-            f"[red]${self.total_cost / max(1, self.num_tasks_succeeded):.3f}[/red]",
+            f"[red]{self._format_cost(max(1, self.num_tasks_succeeded))}[/red]",
         )
         table.add_row("Input Cost per 1M Tokens", self.input_cost_str)
         table.add_row("Output Cost per 1M Tokens", self.output_cost_str)
@@ -576,8 +589,8 @@ class OnlineStatusTracker:
             f"  Average Output Tokens: {METRIC}{int(self.total_completion_tokens / max(1, self.num_tasks_succeeded))}{END}",
             "",
             f"{HEADER}Cost Statistics:{END}",
-            f"  Total Cost: {COST}${self.total_cost:.3f}{END}",
-            f"  Average Cost per Request: {COST}${self.total_cost / max(1, self.num_tasks_succeeded):.3f}{END}",
+            f"  Total Cost: {COST}{self._format_cost()}{END}",
+            f"  Average Cost per Request: {COST}{self._format_cost(max(1, self.num_tasks_succeeded))}{END}",
             f"  Input Cost per 1M Tokens: {COST}{self.input_cost_str}{END}",
             f"  Output Cost per 1M Tokens: {COST}{self.output_cost_str}{END}",
             "",
@@ -605,23 +618,24 @@ class OnlineStatusTracker:
             if self.max_tokens_per_minute is not None:
                 self.available_token_capacity = t.cast(int, self.available_token_capacity)
                 self.max_tokens_per_minute = t.cast(int, self.max_tokens_per_minute)
-                self.available_token_capacity = min(
-                    self.available_token_capacity + self.max_tokens_per_minute * seconds_since_update / 60.0,
-                    self.max_tokens_per_minute,
-                )
+                before = self.available_token_capacity
+                self.available_token_capacity = min(before + self.max_tokens_per_minute * seconds_since_update / 60.0, self.max_tokens_per_minute)
+                self._refilled_output += max(0, self.available_token_capacity - before)
         else:
             self.available_token_capacity = t.cast(_TokenUsage, self.available_token_capacity)
             self.max_tokens_per_minute = t.cast(_TokenUsage, self.max_tokens_per_minute)
             if self.max_tokens_per_minute.input is not None:
+                before = self.available_token_capacity.input
                 self.available_token_capacity.input = min(
-                    self.available_token_capacity.input + self.max_tokens_per_minute.input * seconds_since_update / 60.0,
-                    self.max_tokens_per_minute.input,
+                    before + self.max_tokens_per_minute.input * seconds_since_update / 60.0, self.max_tokens_per_minute.input
                 )
+                self._refilled_input += max(0, self.available_token_capacity.input - before)
             if self.max_tokens_per_minute.output is not None:
+                before = self.available_token_capacity.output
                 self.available_token_capacity.output = min(
-                    self.available_token_capacity.output + self.max_tokens_per_minute.output * seconds_since_update / 60.0,
-                    self.max_tokens_per_minute.output,
+                    before + self.max_tokens_per_minute.output * seconds_since_update / 60.0, self.max_tokens_per_minute.output
                 )
+                self._refilled_output += max(0, self.available_token_capacity.output - before)
 
         self.last_update_time = current_time
 
@@ -675,8 +689,8 @@ class OnlineStatusTracker:
         )
         return has_capacity
 
-    def consume_capacity(self, token_estimate: _TokenUsage):
-        """Consume capacity for a request."""
+    def consume_capacity(self, token_estimate: _TokenUsage) -> tuple[float, float]:
+        """Consume capacity and snapshot the cumulative refill at dispatch."""
         if self.token_limit_strategy == TokenLimitStrategy.combined:
             token_limits = [("total", token_estimate.total, self.max_tokens_per_minute)]
         else:
@@ -703,6 +717,21 @@ class OnlineStatusTracker:
                 self.available_token_capacity.input -= token_estimate.input
                 self.available_token_capacity.output -= token_estimate.output
 
+        return self._refilled_input, self._refilled_output
+
+    def refund_rejected(self, blocked: _TokenUsage, refill_at_dispatch: tuple[float, float]):
+        """Refund only the reservation that has not already refilled during this attempt."""
+        if self.max_tokens_per_minute is None:
+            return
+        input_start, output_start = refill_at_dispatch
+        restored_output = self._refilled_output - output_start
+        if self.token_limit_strategy == TokenLimitStrategy.combined:
+            self.available_token_capacity += max(0, blocked.total - restored_output)
+        else:
+            restored_input = self._refilled_input - input_start
+            self.available_token_capacity.input += max(0, blocked.input - restored_input)
+            self.available_token_capacity.output += max(0, blocked.output - restored_output)
+
     def free_capacity(self, used: _TokenUsage, blocked: _TokenUsage):
         """Free extra consumed capacity.
 
@@ -723,14 +752,18 @@ class OnlineStatusTracker:
         if hasattr(self, "_live"):
             self._live.stop()
 
-    def estimate_request_cost(self, input_tokens: int, output_tokens: int) -> float:
+    def estimate_request_cost(self, input_tokens: int, output_tokens: int) -> Optional[float]:
         """Estimate cost for a request based on token counts."""
+        if self.total_cost is None:
+            return None
         input_cost = (input_tokens * (self.input_cost_per_million or 0)) / 1_000_000
         output_cost = (output_tokens * (self.output_cost_per_million or 0)) / 1_000_000
         return input_cost + output_cost
 
     def update_cost_projection(self, token_count: _TokenUsage | None, pre_request: bool = False):
         """Update cost projections based on token estimates or actual usage."""
+        if self.total_cost is None:
+            return
         # Calculate estimated cost
         if token_count is None:
             estimated_cost = 0
@@ -782,5 +815,5 @@ class OnlineStatusTracker:
             "total_requests": self.total_requests,
             "total_input_tokens": self.total_prompt_tokens,
             "total_output_tokens": self.total_completion_tokens,
-            "total_cost_milli_dollars": self.total_cost * 1000,
+            "total_cost_milli_dollars": self.total_cost * 1000 if self.total_cost is not None else None,
         }

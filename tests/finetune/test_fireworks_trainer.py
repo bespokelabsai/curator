@@ -1,105 +1,15 @@
 """Tests for FireworksTrainer."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock, call
+from weakref import ref
 
 import pytest
 
 from bespokelabs.curator.finetune.config import FireworksTrainerConfig
 from bespokelabs.curator.finetune.trainer import FireworksTrainer
 from bespokelabs.curator.finetune.trainer import fireworks_trainer as fireworks_trainer_module
-from bespokelabs.curator.finetune.types import TrainingExample, TrainingResult
-
-
-# ---------------------------------------------------------------------------
-# Fakes that emulate the Fireworks build SDK (fireworks.LLM / fireworks.Dataset)
-# ---------------------------------------------------------------------------
-class FakeProto:
-    """Stand-in for the protobuf job message."""
-
-    def __init__(self, state_name, output_model=None, metrics_url=None):
-        self.state = SimpleNamespace(name=state_name)
-        self.output_model = output_model
-        self.metrics_file_signed_url = metrics_url
-        self.create_time = None
-
-
-class FakeJob:
-    """Self-advancing fake fine-tuning job."""
-
-    def __init__(self, states, output_model, display_name="job"):
-        self.name = f"accounts/mahesh/supervisedFineTuningJobs/{display_name}"
-        self.url = "https://app.fireworks.ai/job"
-        self.display_name = display_name
-        self._states = list(states)
-        self._i = 0
-        self._final_output = output_model
-        initial = self._states[0]
-        self._proto = FakeProto(initial, output_model if initial == "COMPLETED" else None)
-
-    @property
-    def output_model(self):
-        return self._proto.output_model
-
-    def get(self):
-        self._i = min(self._i + 1, len(self._states) - 1)
-        name = self._states[self._i]
-        self._proto = FakeProto(name, self._final_output if name == "COMPLETED" else None)
-        return self
-
-
-class FakeDataset:
-    """Stand-in for fireworks.Dataset."""
-
-    last_path = None
-
-    def __init__(self, path=None):
-        self.name = "accounts/mahesh/datasets/fake-dataset"
-        self._path = path
-        self.synced = False
-
-    @classmethod
-    def from_file(cls, path):
-        cls.last_path = path
-        return cls(path)
-
-    def sync(self):
-        self.synced = True
-
-
-class FakeLLM:
-    """Stand-in for fireworks.LLM."""
-
-    last_init_kwargs = None
-    last_sft_kwargs = None
-
-    def __init__(self, **kwargs):
-        FakeLLM.last_init_kwargs = kwargs
-        self.kwargs = kwargs
-        self.model = kwargs.get("model")
-        self._gateway = SimpleNamespace(account_id=lambda: "mahesh", _api_key=kwargs.get("api_key"))
-        self.deployment_url = "https://app.fireworks.ai/deployment"
-        self.applied = False
-        self.deleted = False
-
-    def create_supervised_fine_tuning_job(self, display_name, dataset, **kwargs):
-        FakeLLM.last_sft_kwargs = kwargs
-        return FakeJob(["CREATING", "RUNNING", "COMPLETED"], "accounts/mahesh/models/curator-out", display_name)
-
-    def apply(self, wait=True):
-        self.applied = True
-        return self
-
-    def delete_deployment(self, ignore_checks=False, wait=True):
-        self.deleted = True
-
-
-def install_fake_sdk(monkeypatch, llm_cls=FakeLLM):
-    """Patch the trainer module to use the fake SDK."""
-    fake_fireworks = SimpleNamespace(LLM=llm_cls, Dataset=FakeDataset)
-    monkeypatch.setattr(fireworks_trainer_module, "FIREWORKS_AVAILABLE", True)
-    monkeypatch.setattr(fireworks_trainer_module, "fireworks", fake_fireworks)
-    # keep tests fast: never actually sleep while polling
-    monkeypatch.setattr(fireworks_trainer_module.time, "sleep", lambda *a, **k: None)
+from bespokelabs.curator.finetune.types import SamplingConfig, TrainingExample, TrainingResult
 
 
 @pytest.fixture
@@ -166,205 +76,6 @@ class TestFireworksTrainerMockMode:
 
 
 # ---------------------------------------------------------------------------
-# Real mode against a faked SDK
-# ---------------------------------------------------------------------------
-class TestFireworksTrainerWithFakeSDK:
-    """Tests that exercise the real code paths against a faked Fireworks SDK."""
-
-    @pytest.fixture
-    def config(self):
-        return FireworksTrainerConfig(
-            base_model="qwen3-4b",
-            epochs=2,
-            lora_rank=8,
-            learning_rate=1e-4,
-            api_key="fw-test-key",
-            poll_interval_seconds=1,
-        )
-
-    def test_initialize_client_builds_base_llm(self, monkeypatch, config):
-        install_fake_sdk(monkeypatch)
-        trainer = FireworksTrainer(config)
-        assert trainer.is_mock is False
-        assert trainer._account_id == "mahesh"
-        assert FakeLLM.last_init_kwargs["model"] == "accounts/fireworks/models/qwen3-4b"
-        assert FakeLLM.last_init_kwargs["deployment_type"] == "on-demand"
-
-    def test_train_full_flow(self, monkeypatch, config, sample_data):
-        install_fake_sdk(monkeypatch)
-        trainer = FireworksTrainer(config)
-        result = trainer.train(sample_data)
-        assert trainer._is_trained is True
-        assert result.weights_name == "accounts/mahesh/models/curator-out"
-        assert result.samples_processed == 4
-        assert result.metadata["provider"] == "fireworks"
-        # dataset was written and uploaded
-        assert FakeDataset.last_path.endswith(".jsonl")
-        # hyperparameters were forwarded
-        assert FakeLLM.last_sft_kwargs["epochs"] == 2
-        assert FakeLLM.last_sft_kwargs["lora_rank"] == 8
-        assert FakeLLM.last_sft_kwargs["learning_rate"] == 1e-4
-
-    def test_train_omits_none_hyperparameters(self, monkeypatch, sample_data):
-        install_fake_sdk(monkeypatch)
-        config = FireworksTrainerConfig(base_model="qwen3-4b", api_key="k", learning_rate=None, batch_size=None, poll_interval_seconds=1)
-        trainer = FireworksTrainer(config)
-        trainer.train(sample_data)
-        assert "learning_rate" not in FakeLLM.last_sft_kwargs
-        assert "batch_size" not in FakeLLM.last_sft_kwargs
-
-    def test_create_job_filters_unsupported_kwargs(self, monkeypatch, sample_data):
-        """SFT args unsupported by an older SDK signature are dropped, not passed."""
-
-        class NarrowLLM(FakeLLM):
-            def create_supervised_fine_tuning_job(self, display_name, dataset, epochs=None, lora_rank=None):
-                NarrowLLM.last_sft_kwargs = {"epochs": epochs, "lora_rank": lora_rank}
-                return FakeJob(["COMPLETED"], "accounts/mahesh/models/curator-out", display_name)
-
-        install_fake_sdk(monkeypatch, llm_cls=NarrowLLM)
-        config = FireworksTrainerConfig(base_model="qwen3-4b", api_key="k", learning_rate=1e-4, batch_size=128, poll_interval_seconds=1)
-        trainer = FireworksTrainer(config)
-        result = trainer.train(sample_data)  # should not raise despite unsupported kwargs
-        assert result.weights_name == "accounts/mahesh/models/curator-out"
-
-    def test_job_state_name(self):
-        job = FakeJob(["RUNNING"], None)
-        assert FireworksTrainer._job_state_name(job) == "RUNNING"
-        completed = FakeJob(["COMPLETED"], "m")
-        completed._proto = FakeProto("COMPLETED", "m")
-        assert FireworksTrainer._job_state_name(completed) == "COMPLETED"
-
-    def test_job_state_name_handles_integer_and_prefixed_states(self):
-        """The SDK stores _proto.state as a raw int; REST uses JOB_STATE_ prefixes."""
-        # Raw integer enum values (the real SDK representation).
-        assert FireworksTrainer._job_state_name(SimpleNamespace(_proto=SimpleNamespace(state=2))) == "RUNNING"
-        assert FireworksTrainer._job_state_name(SimpleNamespace(_proto=SimpleNamespace(state=3))) == "COMPLETED"
-        assert FireworksTrainer._job_state_name(SimpleNamespace(_proto=SimpleNamespace(state=4))) == "FAILED"
-        # REST-style prefixed string is normalized.
-        assert FireworksTrainer._job_state_name(SimpleNamespace(_proto=SimpleNamespace(state=SimpleNamespace(name="JOB_STATE_COMPLETED")))) == "COMPLETED"
-        # Missing proto/state -> UNKNOWN.
-        assert FireworksTrainer._job_state_name(SimpleNamespace(_proto=None)) == "UNKNOWN"
-
-    def test_poll_job_completes_on_integer_state(self, monkeypatch, config):
-        """_poll_job must detect completion when state is the raw int 3 (COMPLETED)."""
-        install_fake_sdk(monkeypatch)
-        trainer = FireworksTrainer(config)
-
-        class IntStateJob:
-            def __init__(self, states):
-                self._states = states
-                self._i = 0
-                self._proto = SimpleNamespace(state=states[0])
-                self.display_name = "j"
-
-            @property
-            def output_model(self):
-                return "accounts/mahesh/models/m" if self._proto.state == 3 else None
-
-            def get(self):
-                self._i = min(self._i + 1, len(self._states) - 1)
-                self._proto = SimpleNamespace(state=self._states[self._i])
-                return self
-
-        done = trainer._poll_job(IntStateJob([1, 2, 3]))  # CREATING -> RUNNING -> COMPLETED
-        assert done.output_model == "accounts/mahesh/models/m"
-
-    def test_poll_job_raises_on_failure(self, monkeypatch, config):
-        install_fake_sdk(monkeypatch)
-        trainer = FireworksTrainer(config)
-        failing = FakeJob(["RUNNING", "FAILED"], None)
-        with pytest.raises(RuntimeError):
-            trainer._poll_job(failing)
-
-    def test_sample_real_path(self, monkeypatch, config, sample_data):
-        install_fake_sdk(monkeypatch)
-
-        captured = {}
-
-        class FakeCompletions:
-            def create(self, **kwargs):
-                captured.update(kwargs)
-                msg = SimpleNamespace(content="Paris is the capital of France.")
-                return SimpleNamespace(choices=[SimpleNamespace(message=msg)])
-
-        class FakeOpenAI:
-            def __init__(self, base_url=None, api_key=None):
-                captured["base_url"] = base_url
-                self.chat = SimpleNamespace(completions=FakeCompletions())
-
-        import openai
-
-        monkeypatch.setattr(openai, "OpenAI", FakeOpenAI)
-
-        trainer = FireworksTrainer(config)
-        trainer.train(sample_data)
-        response = trainer.sample("What is the capital of France?")
-        assert response == "Paris is the capital of France."
-        # LoRA inference must route through the dedicated deployment: model#deployment
-        assert captured["model"].startswith("accounts/mahesh/models/curator-out#")
-        assert "/deployments/" in captured["model"]
-        assert captured["base_url"] == config.inference_base_url
-        # deployment was provisioned for inference
-        assert trainer._deployment_ready is True
-
-    def test_deploy_and_delete(self, monkeypatch, config, sample_data):
-        install_fake_sdk(monkeypatch)
-        trainer = FireworksTrainer(config)
-        trainer.train(sample_data)
-        deployment = trainer.deploy()
-        assert deployment.applied is True
-        trainer.delete_deployment()
-        assert trainer._deployment_ready is False
-
-    def test_close_always_tears_down_deployment(self, monkeypatch, config, sample_data):
-        """close() must release the billable deployment unconditionally (P1)."""
-        install_fake_sdk(monkeypatch)
-        trainer = FireworksTrainer(config)
-        trainer.train(sample_data)
-        trainer.deploy()
-        assert trainer._deployment_ready is True
-        trainer.close()
-        assert trainer._deployment_ready is False
-        assert trainer._deployment_llm is None
-
-    def test_context_manager_tears_down_deployment(self, monkeypatch, config, sample_data):
-        """Using the trainer as a context manager tears down the deployment on exit."""
-        install_fake_sdk(monkeypatch)
-        with FireworksTrainer(config) as trainer:
-            trainer.train(sample_data)
-            trainer.deploy()
-            assert trainer._deployment_ready is True
-        assert trainer._deployment_ready is False
-        assert trainer._deployment_llm is None
-
-    def test_failed_retrain_resets_trained_state(self, monkeypatch, config, sample_data):
-        """A failed re-train must not leave stale trained-model state behind (P2)."""
-        install_fake_sdk(monkeypatch)
-        trainer = FireworksTrainer(config)
-        trainer.train(sample_data)
-        assert trainer._is_trained is True
-        assert trainer._output_model == "accounts/mahesh/models/curator-out"
-
-        def boom(_dataset_obj):
-            raise RuntimeError("fireworks job failed")
-
-        monkeypatch.setattr(trainer, "_create_job", boom)
-        with pytest.raises(RuntimeError):
-            trainer.train(sample_data)
-        # The previous run's model must NOT be retained after a failed retrain.
-        assert trainer._is_trained is False
-        assert trainer._output_model is None
-
-    def test_sample_in_real_mode_without_training_raises(self, monkeypatch, config):
-        """In real mode, sampling without a trained model must raise, not fabricate (P3)."""
-        install_fake_sdk(monkeypatch)
-        trainer = FireworksTrainer(config)
-        assert trainer.is_mock is False
-        assert trainer._is_trained is False
-        with pytest.raises(RuntimeError):
-            trainer.sample("What is the capital of France?")
-
-
 class TestCustomFireworksTrainer:
     """Tests for custom trainer subclasses."""
 
@@ -383,3 +94,340 @@ class TestCustomFireworksTrainer:
         example = trainer.format_example({"question": "What is Python?", "answer": "A language."})
         assert len(example.messages) == 2
         assert example.messages[0].content == "What is Python?"
+
+
+class Tokenizer:
+    def get_chat_template(self):
+        return "{% generation %}"
+
+    def apply_chat_template(self, messages, *, add_generation_prompt, **kwargs):
+        if add_generation_prompt:
+            return [1, 2]
+        return {"input_ids": [1, 2, 3, 4], "assistant_masks": [0, 0, 1, 1]}
+
+    def decode(self, tokens, skip_special_tokens):
+        assert skip_special_tokens
+        return str(tokens[0])
+
+
+class ModelInput(list):
+    def to_ints(self):
+        return list(self)
+
+
+def datum(model_input, loss_fn_inputs):
+    inputs = {k: SimpleNamespace(data=v) if isinstance(v, list) else v for k, v in loss_fn_inputs.items()}
+    return SimpleNamespace(model_input=model_input, loss_fn_inputs=inputs)
+
+
+@pytest.fixture
+def sdk(monkeypatch):
+    service = Mock(training_session_id="ts-1", training_session_name="accounts/me/trainingSessions/ts-1")
+    client = service.create_lora_training_client.return_value
+    client.run_id = "run-id"
+    client.forward_backward.return_value.result.return_value.metrics = {"loss:sum": 6.0, "response_tokens": 4}
+    client.save_weights_for_sampler.return_value.result.return_value.path = "snapshot"
+    service.create_sampling_client.return_value.sample.return_value.result.return_value.sequences = [SimpleNamespace(tokens=[8, 9], logprobs=[-0.5, -0.5])]
+    fake = SimpleNamespace(
+        FiretitanServiceClient=Mock(return_value=service),
+        FireworksClient=Mock(),
+        AdamParams=SimpleNamespace,
+        SamplingParams=SimpleNamespace,
+        Datum=datum,
+        ModelInput=SimpleNamespace(from_ints=ModelInput),
+    )
+    monkeypatch.setattr(fireworks_trainer_module, "_load_sdk", lambda: fake)
+    return fake
+
+
+@pytest.fixture
+def trainer(sdk):
+    config = FireworksTrainerConfig(base_model="student", api_key="key", epochs=2, batch_size=3, training_tier="free", learning_rate=0.0002)
+    return FireworksTrainer(config, tokenizer=Tokenizer())
+
+
+def test_serverless_loop_and_sampling(trainer, sdk, sample_data):
+    service = sdk.FiretitanServiceClient.return_value
+    client = service.create_lora_training_client.return_value
+    with trainer:
+        with pytest.raises(RuntimeError):
+            trainer.sample("before")
+        result = trainer.train(iter(sample_data))
+        sdk.FiretitanServiceClient.assert_called_once_with(api_key="key", base_url="https://api.fireworks.ai/training/v1/serverless")
+        service.create_lora_training_client.assert_called_once_with(
+            base_model="accounts/fireworks/models/student", rank=8, training_tier="free", user_metadata={"display_name": "curator-sft"}
+        )
+        assert result.total_steps == 4
+        assert result.loss_history == [1.5] * 4
+        assert result.samples_processed == 8
+        assert result.tokens_processed == 24
+        assert result.metadata["run_id"] == "run-id"
+        assert result.weights_name == "snapshot"
+        assert [len(c.args[0]) for c in client.forward_backward.call_args_list] == [3, 1, 3, 1]
+        data, objective = client.forward_backward.call_args.args
+        assert objective == "cross_entropy"
+        assert data[0].model_input == [1, 2, 3]
+        assert data[0].loss_fn_inputs["target_tokens"].data == [2, 3, 4]
+        assert data[0].loss_fn_inputs["weights"].data == [0, 1, 1]
+        assert client.optim_step.return_value.result.call_count == 4
+        assert all(call.kwargs["grad_accumulation_normalization"] == "num_loss_tokens" for call in client.optim_step.call_args_list)
+        assert client.optim_step.call_args.args[0].learning_rate == 0.0002
+        assert trainer.sample("hello", SamplingConfig(stop_sequences=["stop"]), system_prompt="system") == "8"
+        sampler = service.create_sampling_client.return_value
+        assert sampler.sample.call_args.kwargs["sampling_params"].stop == ["stop"]
+        assert trainer.sample("again") == "8"
+        service.create_sampling_client.assert_called_once_with(model_path="snapshot", tokenizer=trainer._tokenizer)
+        trainer.save_weights("another")
+        with pytest.raises(ValueError):
+            trainer.save_weights("final")
+    trainer.close()
+    sampler.close.assert_called_once()
+    service.delete_training_session.assert_called_once()
+    service.close.assert_called_once()
+    with pytest.raises(RuntimeError):
+        trainer.sample("after")
+
+
+@pytest.mark.parametrize("stage", ["forward_backward", "optim_step", "save_weights_for_sampler"])
+def test_failed_retrain_invalidates_weights(trainer, sdk, sample_data, stage):
+    trainer.train(sample_data)
+    service = sdk.FiretitanServiceClient.return_value
+    getattr(trainer._client, stage).return_value.result.side_effect = RuntimeError("failed")
+    with pytest.raises(RuntimeError, match="failed"):
+        trainer.train(sample_data)
+    assert service.delete_training_session.call_count == 2
+    assert service.close.call_count == 2
+    assert trainer.output_model is None
+    with pytest.raises(RuntimeError):
+        trainer.sample("no stale weights")
+
+
+def test_invalid_input(trainer, sample_data):
+    with pytest.raises(ValueError, match="empty"):
+        trainer.train([])
+    with pytest.raises(ValueError, match="assistant"):
+        trainer.train([{"messages": [{"role": "user", "content": "question"}]}])
+    trainer.config.max_context_length = 3
+    with pytest.raises(ValueError, match="max_context_length"):
+        trainer.train(sample_data)
+
+
+def test_promotion_uses_exact_run(trainer, sdk, sample_data):
+    trainer.config.output_model = "student-v2"
+    control = sdk.FireworksClient.return_value
+    control.list_training_session_checkpoints.return_value = [
+        {"promotable": True, "checkpointName": "another-final-abcd", "name": "other"},
+        {"promotable": True, "checkpointName": "run-id-final-abcd", "name": "target"},
+    ]
+    control.promote_session_checkpoint.return_value = {"name": "accounts/me/models/student-v2"}
+    with trainer:
+        assert trainer.train(sample_data).weights_name == "accounts/me/models/student-v2"
+        control.promote_session_checkpoint.assert_called_once_with(name="target", output_model_id="student-v2", base_model="accounts/fireworks/models/student")
+        assert trainer.sample("hello") == "8"
+        assert trainer._service.create_sampling_client.call_args.kwargs["model_path"] == "snapshot"
+    control.close.assert_called_once()
+
+
+def test_dpo(trainer, sdk):
+    service = sdk.FiretitanServiceClient.return_value
+    policy = service.create_lora_training_client.return_value
+    policy.save_weights_for_sampler.return_value.result.side_effect = [SimpleNamespace(path="initial"), SimpleNamespace(path="trained")]
+    reference = service.create_sampling_client.return_value
+    reference.compute_logprobs.return_value.result.return_value = [None, -2.0, -1.0, -1.0]
+    policy.forward.return_value.result.return_value.loss_fn_outputs = [{"logprobs": SimpleNamespace(data=[-1.0] * 3)}] * 2
+    with trainer:
+        result = trainer.train_dpo([{"prompt": "question", "chosen": "yes", "rejected": "no"}])
+    assert result.final_loss == pytest.approx(0.69314718)
+    data, objective = policy.forward_backward.call_args.args
+    assert objective == "cross_entropy"
+    assert data[0].loss_fn_inputs["weights"].data == pytest.approx([0, 0.05, 0.05])
+    assert data[1].loss_fn_inputs["weights"].data == pytest.approx([0, -0.05, -0.05])
+    assert result.weights_name == "trained"
+    assert policy.save_weights_for_sampler.call_args_list == [call("dpo-reference"), call("final")]
+    service.create_reference_client.assert_not_called()
+    service.create_sampling_client.assert_called_once_with(model_path="initial", tokenizer=trainer._tokenizer)
+    assert reference.compute_logprobs.call_args_list == [call([1, 2, 3, 4])] * 4
+    reference.close.assert_called_once()
+    assert "grad_accumulation_normalization" not in policy.optim_step.call_args.kwargs
+
+
+@pytest.mark.parametrize("values", [[None, -1.0], [None, -1.0, None, -1.0], [None, -1.0, float("nan"), -1.0]])
+def test_dpo_rejects_invalid_reference_scores_and_releases_sampler(trainer, sdk, values):
+    service = sdk.FiretitanServiceClient.return_value
+    reference = service.create_sampling_client.return_value
+    reference.compute_logprobs.return_value.result.return_value = values
+    with pytest.raises(ValueError, match="reference log probability"):
+        trainer.train_dpo([{"prompt": "question", "chosen": "yes", "rejected": "no"}])
+    service.create_lora_training_client.return_value.optim_step.assert_not_called()
+    reference.close.assert_called_once()
+    service.delete_training_session.assert_called_once()
+
+
+def test_rl(trainer, sdk):
+    service = sdk.FiretitanServiceClient.return_value
+    sampler = service.create_sampling_client.return_value
+    sampler.sample.return_value.result.return_value.sequences.append(SimpleNamespace(tokens=[7], logprobs=[-1]))
+    with trainer:
+        result = trainer.train_rl([{"prompt": "question", "answer": "8"}], lambda row, reply: reply == row["answer"], num_samples=2)
+        data, objective = trainer._client.forward_backward.call_args.args
+    assert result.total_steps == 2
+    assert sampler.close.call_count == 2
+    assert objective == "importance_sampling"
+    assert data[0].loss_fn_inputs["advantages"].data == [0, 0.5, 0.5]
+    assert data[1].loss_fn_inputs["advantages"].data == [0, -0.5]
+    assert data[1].loss_fn_inputs["logprobs"].data == [0, -1]
+
+
+def test_installed_sdk_types(monkeypatch, sample_data):
+    sdk = pytest.importorskip("fireworks.training.sdk")
+    service = Mock()
+    client = service.create_lora_training_client.return_value
+    client.forward_backward.return_value.result.return_value.metrics = {"loss:sum": 2.0, "response_tokens": 2}
+    client.save_weights_for_sampler.return_value.result.return_value.path = "snapshot"
+    monkeypatch.setattr(sdk, "FiretitanServiceClient", Mock(return_value=service))
+    with FireworksTrainer(FireworksTrainerConfig(base_model="student", api_key="key"), tokenizer=Tokenizer()) as trainer:
+        trainer.train(sample_data)
+        assert isinstance(client.optim_step.call_args.args[0], sdk.AdamParams)
+        data = client.forward_backward.call_args.args[0]
+        assert data[0].model_input.to_ints() == [1, 2, 3]
+        assert data[0].loss_fn_inputs["weights"].data == [0.0, 1.0, 1.0]
+
+
+def test_template_without_generation_blocks(trainer, sample_data):
+    tokenizer = Mock()
+    tokenizer.get_chat_template.return_value = "simple chat template"
+    tokenizer.apply_chat_template.side_effect = [[1, 2, 3, 4], [1, 2]]
+    example = trainer.format_example(sample_data[0])
+    assert trainer.data_formatter.training_tokens(example, tokenizer) == ([1, 2, 3, 4], [0, 0, 1, 1])
+    tokenizer.apply_chat_template.side_effect = [[1, 2, 3, 4], [1, 7]]
+    with pytest.raises(ValueError, match="boundaries"):
+        trainer.data_formatter.training_tokens(example, tokenizer)
+
+
+def test_initialization_error_never_becomes_mock(trainer, sdk, sample_data):
+    service = sdk.FiretitanServiceClient.return_value
+    service.create_lora_training_client.side_effect = RuntimeError("quota")
+    with pytest.raises(RuntimeError, match="quota"):
+        trainer.train(sample_data)
+    assert not trainer.is_mock
+    service.delete_training_session.assert_called_once()
+    service.close.assert_called_once()
+
+
+def test_validate_entire_sft_dataset_before_connecting(trainer, sdk, sample_data):
+    sample_data[-1] = {"messages": [{"role": "user", "content": "missing answer"}]}
+    with pytest.raises(ValueError, match="assistant"):
+        trainer.train(sample_data)
+    sdk.FiretitanServiceClient.assert_not_called()
+
+
+def test_sft_discards_validation_inputs_before_connecting(trainer, sdk, sample_data, monkeypatch):
+    inputs = []
+
+    def track_input(tokens):
+        model_input = ModelInput(tokens)
+        inputs.append(ref(model_input))
+        return model_input
+
+    def check_validation(**kwargs):
+        assert len(inputs) == len(sample_data)
+        assert all(item() is None for item in inputs)
+        return sdk.FiretitanServiceClient.return_value
+
+    sdk.ModelInput.from_ints = track_input
+    sdk.FiretitanServiceClient.side_effect = check_validation
+    formatter = Mock(wraps=trainer.format_example)
+    monkeypatch.setattr(trainer, "format_example", formatter)
+    with trainer:
+        trainer.train(iter(sample_data))
+    assert formatter.call_count == len(sample_data)
+    assert len(inputs) == len(sample_data) * (trainer.config.epochs + 1)
+
+
+def test_retry_session_cleanup(trainer, sdk, sample_data):
+    service = sdk.FiretitanServiceClient.return_value
+    service.delete_training_session.side_effect = [RuntimeError("unavailable"), None]
+    with pytest.raises(RuntimeError, match="unavailable"), trainer:
+        trainer.train(sample_data)
+        trainer.sample("hello")
+    service.close.assert_not_called()
+    with pytest.raises(RuntimeError, match="session open"):
+        trainer.sample("after")
+    trainer.close()
+    trainer.close()
+    assert service.delete_training_session.call_count == 2
+    service.close.assert_called_once()
+    service.create_sampling_client.return_value.close.assert_called_once()
+
+
+def test_failed_promotion_retains_snapshot_and_identifiers(trainer, sdk, sample_data):
+    trainer.config.output_model = "already-used"
+    control = sdk.FireworksClient.return_value
+    control.list_training_session_checkpoints.return_value = [{"promotable": True, "checkpointName": "run-id-final-abcd", "name": "target"}]
+    control.promote_session_checkpoint.side_effect = ValueError("name taken")
+    with pytest.raises(RuntimeError, match="snapshot.*ts-1.*run-id") as error:
+        trainer.train(sample_data)
+    assert isinstance(error.value.__cause__, ValueError)
+    assert trainer.output_model == "snapshot"
+    sdk.FiretitanServiceClient.return_value.delete_training_session.assert_called_once()
+
+
+def test_multiturn_reasoning_template_preserves_historical_answers(trainer):
+    class ReasoningTokenizer:
+        eos_token_id = ord("|")
+
+        def get_chat_template(self):
+            return "no generation blocks"
+
+        def apply_chat_template(self, messages, *, tokenize, add_generation_prompt):
+            assert len(messages) == 4 and not tokenize and not add_generation_prompt
+            return "".join(m["role"] + ":" + ("<think></think>" if i == 3 else "") + m["content"] + "|" for i, m in enumerate(messages))
+
+        def __call__(self, text, *, add_special_tokens, return_offsets_mapping):
+            return {"input_ids": list(map(ord, text)), "offset_mapping": [(i, i + 1) for i in range(len(text))]}
+
+    example = TrainingExample.from_dict_messages(
+        [
+            {"role": "user", "content": "same"},
+            {"role": "assistant", "content": "same"},
+            {"role": "user", "content": "next"},
+            {"role": "assistant", "content": "final"},
+        ]
+    )
+    tokens, mask = trainer.data_formatter.training_tokens(example, ReasoningTokenizer())
+    assert "".join(chr(t) for t, w in zip(tokens, mask, strict=True) if w) == "same|final|"
+
+
+@pytest.mark.parametrize("slow", [False, True])
+@pytest.mark.parametrize("suffix", [" <|eot_id|>", "\n|", ""])
+@pytest.mark.parametrize("ends_with_user", [False, True])
+def test_multiturn_masks_template_terminator_without_next_role(trainer, slow, suffix, ends_with_user):
+    class ChatTokenizer:
+        eos_token = "|"
+
+        def get_chat_template(self):
+            return "simple"
+
+        def apply_chat_template(self, messages, *, tokenize, add_generation_prompt):
+            chat = "".join(m["role"] + ":" + m["content"] + suffix for m in messages)
+            if suffix == " <|eot_id|>" and messages[-1]["role"] == "assistant":
+                chat += self.eos_token
+            return chat
+
+        def __call__(self, text, *, add_special_tokens, return_offsets_mapping=False):
+            if slow and return_offsets_mapping:
+                raise NotImplementedError("offsets unavailable")
+            encoded = {"input_ids": list(map(ord, text))}
+            if return_offsets_mapping:
+                encoded["offset_mapping"] = [(i, i + 1) for i in range(len(text))]
+            return encoded
+
+    turns = [("user", "question"), ("assistant", "first"), ("user", "next"), ("assistant", "last")]
+    if ends_with_user:
+        turns.append(("user", "more"))
+    example = TrainingExample.from_dict_messages([{"role": role, "content": text} for role, text in turns])
+    ids, mask = trainer.data_formatter.training_tokens(example, ChatTokenizer())
+    expected = "first" + suffix + "last" + suffix
+    if suffix == " <|eot_id|>" and not ends_with_user:
+        expected += ChatTokenizer.eos_token
+    assert "".join(chr(t) for t, w in zip(ids, mask, strict=True) if w) == expected

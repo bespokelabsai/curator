@@ -125,6 +125,37 @@ class _InferenceNetCostProcessor(_LitellmCostProcessor):
         return super().cost(completion_window=completion_window, **kwargs) * times
 
 
+def fireworks_prices_per_million(model: str, input_price=None, output_price=None):
+    """Resolve the same Fireworks rates for projections and completed requests."""
+    if input_price is not None:
+        return input_price, input_price if output_price is None else output_price
+
+    # LiteLLM infers a model-size category for some unlisted models. Its
+    # catch-all fireworks-ai-default entry has two zero prices for unknowns.
+    try:
+        prompt, completion = litellm.cost_per_token(model=model, custom_llm_provider="fireworks_ai", prompt_tokens=1, completion_tokens=1)
+    except (KeyError, TypeError, ValueError, litellm.NotFoundError):
+        return None, None
+    if prompt is None or completion is None:
+        return None, None
+    if not (prompt or completion) and f"fireworks_ai/{model}" not in litellm.model_cost:
+        return None, None
+    return prompt * 1e6, completion * 1e6
+
+
+class _FireworksCostProcessor:
+    """Keep per-run price overrides local to the Fireworks processor."""
+
+    def __init__(self, config, batch=False):
+        self.input_price, self.output_price = fireworks_prices_per_million(config.model, config.in_mtok_cost, config.out_mtok_cost)
+
+    def cost(self, *, completion_response, **kwargs):
+        if self.input_price is None or self.output_price is None:
+            return None
+        usage = completion_response["usage"]
+        return (self.input_price * usage["prompt_tokens"] + self.output_price * usage["completion_tokens"]) / 1e6
+
+
 class _AzureCostProcessor(_LitellmCostProcessor):
     """Cost processor for Azure OpenAI.
 
@@ -149,6 +180,7 @@ COST_PROCESSOR = defaultdict(lambda: _LitellmCostProcessor)
 COST_PROCESSOR["klusterai"] = _KlusterAICostProcessor
 COST_PROCESSOR["inference.net"] = _InferenceNetCostProcessor
 COST_PROCESSOR["azure"] = _AzureCostProcessor
+COST_PROCESSOR["fireworks"] = _FireworksCostProcessor
 
 
 def cost_processor_factory(backend, config=None, batch=False):

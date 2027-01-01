@@ -148,6 +148,7 @@ class BaseBackendParams(t.TypedDict, total=False):
 
     model: t.Optional[str]
     base_url: t.Optional[str]
+    api_key: t.Optional[str]
     max_retries: t.Optional[int]
     request_timeout: t.Optional[int]
     require_all_responses: t.Optional[bool]
@@ -157,6 +158,7 @@ class OnlineBackendParams(BaseBackendParams, total=False):
     """TypedDict for online processor."""
 
     max_requests_per_minute: t.Optional[int]
+    max_concurrent_requests: t.Optional[int]
     max_tokens_per_minute: t.Optional[int]
     max_input_tokens_per_minute: t.Optional[int]
     max_output_tokens_per_minute: t.Optional[int]

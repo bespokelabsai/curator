@@ -15,8 +15,8 @@ class TestFireworksTrainerConfig:
         assert config.epochs == 1
         assert config.lora_rank == 8
         assert config.learning_rate is None
-        assert config.deployment_type == "on-demand"
-        assert config.inference_base_url == "https://api.fireworks.ai/inference/v1"
+        assert config.training_tier is None
+        assert config.tokenizer_model is None
 
     def test_qualified_base_model_short_id(self):
         """Test short ids are expanded to fully-qualified resource names."""
@@ -37,7 +37,7 @@ class TestFireworksTrainerConfig:
             lora_rank=16,
             batch_size=32768,
             max_context_length=4096,
-            early_stop=True,
+            training_tier="free",
             output_model="my-model",
             display_name="my-job",
         )
@@ -46,17 +46,17 @@ class TestFireworksTrainerConfig:
         assert config.lora_rank == 16
         assert config.batch_size == 32768
         assert config.max_context_length == 4096
-        assert config.early_stop is True
+        assert config.training_tier == "free"
         assert config.output_model == "my-model"
         assert config.display_name == "my-job"
 
-    @pytest.mark.parametrize("rank", [1, 2, 4, 8, 16, 32, None])
+    @pytest.mark.parametrize("rank", [1, 2, 4, 8, 16, 32])
     def test_valid_lora_ranks(self, rank):
-        """Test all valid LoRA ranks (powers of two up to 32, or None)."""
+        """Test all valid LoRA ranks (powers of two up to 32)."""
         config = FireworksTrainerConfig(base_model="qwen3-4b", lora_rank=rank)
         assert config.lora_rank == rank
 
-    @pytest.mark.parametrize("rank", [3, 7, 12, 64])
+    @pytest.mark.parametrize("rank", [3, 7, 12, 64, None])
     def test_invalid_lora_ranks(self, rank):
         """Test invalid LoRA ranks are rejected."""
         with pytest.raises(ValueError):
@@ -88,6 +88,8 @@ class TestFireworksTrainerConfig:
         monkeypatch.setenv("FIREWORKS_API_KEY", "env-key")
         config = FireworksTrainerConfig(base_model="qwen3-4b", api_key="explicit-key")
         assert config.api_key == "explicit-key"
+        assert "explicit-key" not in repr(config)
+        assert "api_key" not in config.model_dump()
 
     def test_validation(self):
         """Test numeric field validation."""
