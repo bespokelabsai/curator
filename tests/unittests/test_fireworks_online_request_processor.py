@@ -239,7 +239,7 @@ async def test_null_global_choice_count_uses_one_choice():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("code", [400, 429, 503])
+@pytest.mark.parametrize("code", [400, 408, 429, 503, 504])
 @pytest.mark.parametrize("combined", [False, True])
 async def test_rejected_request_releases_original_reservation(code, combined, tmp_path):
     params = {"max_tokens_per_minute": 4000} if combined else {"max_output_tokens_per_minute": 4000}
@@ -252,14 +252,36 @@ async def test_rejected_request_releases_original_reservation(code, combined, tm
     tracker.available_token_capacity = 4000 if combined else _TokenUsage(input=100_000, output=4000)
     reserved = processor.estimate_request_tokens(request.generic_request)
     assert reserved.output == 8192
-    tracker.consume_capacity(reserved)
+    request.refill_at_dispatch = tracker.consume_capacity(reserved)
+    remaining = tracker.available_token_capacity if combined else tracker.available_token_capacity.model_copy()
     processor._add_output_token_moving_window(10)
     retries = asyncio.Queue()
     await processor.handle_single_request_with_retries(
         request, session_returning(code, {"Retry-After": "1"}), retries, str(tmp_path / "responses.jsonl"), tracker, reserved
     )
     assert retries.get_nowait() is request
-    assert tracker.available_token_capacity == (4000 if combined else _TokenUsage(input=100_000, output=4000))
+    if code in (408, 504):
+        assert tracker.available_token_capacity == remaining
+    else:
+        assert tracker.available_token_capacity == (4000 if combined else _TokenUsage(input=100_000, output=4000))
+
+
+@pytest.mark.parametrize("combined", [False, True])
+@pytest.mark.parametrize("seconds,expected", [(15, 250), (30, 0)])
+def test_delayed_rejection_does_not_refund_replenished_tokens(monkeypatch, combined, seconds, expected):
+    clock = Mock(time=Mock(return_value=60))
+    monkeypatch.setattr("bespokelabs.curator.status_tracker.online_status_tracker.time", clock)
+    strategy = TokenLimitStrategy.combined if combined else TokenLimitStrategy.seperate
+    limit = 1000 if combined else _TokenUsage(input=1000, output=1000)
+    tracker = OnlineStatusTracker(token_limit_strategy=strategy, max_tokens_per_minute=limit, last_update_time=0)
+    tracker.update_capacity()
+    blocked = _TokenUsage(output=500)
+    at_dispatch = tracker.consume_capacity(blocked)
+    clock.time.return_value += seconds
+    tracker.update_capacity()
+    tracker.consume_capacity(_TokenUsage(output=500 + seconds * 1000 // 60))
+    tracker.refund_rejected(blocked, at_dispatch)
+    assert (tracker.available_token_capacity if combined else tracker.available_token_capacity.output) == expected
 
 
 def test_multichoice_usage_is_normalized_per_completion():

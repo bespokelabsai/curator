@@ -95,6 +95,8 @@ class OnlineStatusTracker:
 
     def __post_init__(self):
         """Post init."""
+        # Cumulative credits issued by the token buckets, independent of spending.
+        self._refilled_input = self._refilled_output = 0.0
         if self.token_limit_strategy == TokenLimitStrategy.combined:
             self.available_token_capacity = t.cast(float, self.available_token_capacity)
         else:
@@ -616,23 +618,24 @@ class OnlineStatusTracker:
             if self.max_tokens_per_minute is not None:
                 self.available_token_capacity = t.cast(int, self.available_token_capacity)
                 self.max_tokens_per_minute = t.cast(int, self.max_tokens_per_minute)
-                self.available_token_capacity = min(
-                    self.available_token_capacity + self.max_tokens_per_minute * seconds_since_update / 60.0,
-                    self.max_tokens_per_minute,
-                )
+                before = self.available_token_capacity
+                self.available_token_capacity = min(before + self.max_tokens_per_minute * seconds_since_update / 60.0, self.max_tokens_per_minute)
+                self._refilled_output += max(0, self.available_token_capacity - before)
         else:
             self.available_token_capacity = t.cast(_TokenUsage, self.available_token_capacity)
             self.max_tokens_per_minute = t.cast(_TokenUsage, self.max_tokens_per_minute)
             if self.max_tokens_per_minute.input is not None:
+                before = self.available_token_capacity.input
                 self.available_token_capacity.input = min(
-                    self.available_token_capacity.input + self.max_tokens_per_minute.input * seconds_since_update / 60.0,
-                    self.max_tokens_per_minute.input,
+                    before + self.max_tokens_per_minute.input * seconds_since_update / 60.0, self.max_tokens_per_minute.input
                 )
+                self._refilled_input += max(0, self.available_token_capacity.input - before)
             if self.max_tokens_per_minute.output is not None:
+                before = self.available_token_capacity.output
                 self.available_token_capacity.output = min(
-                    self.available_token_capacity.output + self.max_tokens_per_minute.output * seconds_since_update / 60.0,
-                    self.max_tokens_per_minute.output,
+                    before + self.max_tokens_per_minute.output * seconds_since_update / 60.0, self.max_tokens_per_minute.output
                 )
+                self._refilled_output += max(0, self.available_token_capacity.output - before)
 
         self.last_update_time = current_time
 
@@ -686,8 +689,8 @@ class OnlineStatusTracker:
         )
         return has_capacity
 
-    def consume_capacity(self, token_estimate: _TokenUsage):
-        """Consume capacity for a request."""
+    def consume_capacity(self, token_estimate: _TokenUsage) -> tuple[float, float]:
+        """Consume capacity and snapshot the cumulative refill at dispatch."""
         if self.token_limit_strategy == TokenLimitStrategy.combined:
             token_limits = [("total", token_estimate.total, self.max_tokens_per_minute)]
         else:
@@ -713,6 +716,21 @@ class OnlineStatusTracker:
             if self.max_tokens_per_minute is not None:
                 self.available_token_capacity.input -= token_estimate.input
                 self.available_token_capacity.output -= token_estimate.output
+
+        return self._refilled_input, self._refilled_output
+
+    def refund_rejected(self, blocked: _TokenUsage, refill_at_dispatch: tuple[float, float]):
+        """Refund only the reservation that has not already refilled during this attempt."""
+        if self.max_tokens_per_minute is None:
+            return
+        input_start, output_start = refill_at_dispatch
+        restored_output = self._refilled_output - output_start
+        if self.token_limit_strategy == TokenLimitStrategy.combined:
+            self.available_token_capacity += max(0, blocked.total - restored_output)
+        else:
+            restored_input = self._refilled_input - input_start
+            self.available_token_capacity.input += max(0, blocked.input - restored_input)
+            self.available_token_capacity.output += max(0, blocked.output - restored_output)
 
     def free_capacity(self, used: _TokenUsage, blocked: _TokenUsage):
         """Free extra consumed capacity.

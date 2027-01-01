@@ -161,6 +161,7 @@ class FireworksOnlineRequestProcessor(OpenAIOnlineRequestProcessor):
                     status_tracker.time_of_last_rate_limit_error = time.time()
                     raise RateLimitError(f"Fireworks API error 429: {await response.text()}")
             if response.status != 200:
-                error = RequestRejectedError if 400 <= response.status < 500 or response.status == 503 else RuntimeError
+                # Only refund explicit rejections. A timeout may have consumed tokens.
+                error = RequestRejectedError if response.status in (400, 401, 403, 404, 413, 422, 503) else RuntimeError
                 raise error(f"Fireworks API error {response.status}: {await response.text()}")
             return await response.json()

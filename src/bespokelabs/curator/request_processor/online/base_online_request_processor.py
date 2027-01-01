@@ -61,6 +61,7 @@ class APIRequest:
     result: list = field(default_factory=list)
     prompt_formatter: PromptFormatter = field(default=None)
     created_at: datetime.datetime = field(default_factory=datetime.datetime.now)
+    refill_at_dispatch: tuple[float, float] = (0.0, 0.0)
 
 
 class BaseOnlineRequestProcessor(BaseRequestProcessor, ABC):
@@ -402,7 +403,7 @@ class BaseOnlineRequestProcessor(BaseRequestProcessor, ABC):
                     await self.cool_down_if_rate_limit_error(status_tracker)
 
                     # Consume capacity before making request
-                    status_tracker.consume_capacity(token_estimate)
+                    request.refill_at_dispatch = status_tracker.consume_capacity(token_estimate)
                     task = asyncio.create_task(
                         self.handle_single_request_with_retries(
                             request=request,
@@ -449,7 +450,7 @@ class BaseOnlineRequestProcessor(BaseRequestProcessor, ABC):
                     await self.cool_down_if_rate_limit_error(status_tracker)
 
                     # Consume capacity before making request
-                    status_tracker.consume_capacity(token_estimate)
+                    retry_request.refill_at_dispatch = status_tracker.consume_capacity(token_estimate)
 
                     task = asyncio.create_task(
                         self.handle_single_request_with_retries(
@@ -538,9 +539,7 @@ class BaseOnlineRequestProcessor(BaseRequestProcessor, ABC):
 
         except Exception as e:
             if isinstance(e, RequestRejectedError) and blocked_capacity is not None:
-                # Release the original reservation before retrying. Concurrent
-                # completions may already have changed the rolling estimate.
-                self._free_capacity(status_tracker, _TokenUsage(), blocked_capacity)
+                status_tracker.refund_rejected(blocked_capacity, request.refill_at_dispatch)
             if not isinstance(e, RateLimitError):
                 status_tracker.num_other_errors += 1
             request.result.append(e)
