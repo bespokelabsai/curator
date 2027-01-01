@@ -13,6 +13,8 @@ from bespokelabs.curator.status_tracker.online_status_tracker import TokenLimitS
 from bespokelabs.curator.types.token_usage import _TokenUsage
 
 _BASE_URL = "https://api.fireworks.ai/inference/v1"
+# Use this only to select comparable history. Models can have different defaults.
+_DEFAULT_LIMIT_HINT = 2048
 
 
 def qualify_model(model: str) -> str:
@@ -58,50 +60,58 @@ class FireworksOnlineRequestProcessor(OpenAIOnlineRequestProcessor):
         body["model"] = self.config.model
         return body
 
-    def _output_limit(self, params):
-        if "max_tokens" not in params and "max_completion_tokens" not in params:
-            params = self.config.generation_params
-        limit = params.get("max_tokens")
-        alias = params.get("max_completion_tokens")
+    def _output_limits(self, params):
+        # The formatter merges row parameters over global ones. An explicit
+        # null asks for the model default, even if a global limit was set.
+        defaults = self.config.generation_params
+        source = params if "max_tokens" in params or "max_completion_tokens" in params else defaults
+        limit = source.get("max_tokens")
+        alias = source.get("max_completion_tokens")
         if alias is not None:
             if limit is not None:
                 raise ValueError("Specify only one of max_tokens and max_completion_tokens")
             limit = alias
         if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0):
             raise ValueError("max_tokens or max_completion_tokens must be a positive integer")
-        return limit
+        choices = params.get("n", defaults.get("n", 1))
+        if isinstance(choices, bool) or not isinstance(choices, int) or not 1 <= choices <= 128:
+            raise ValueError("n must be an integer between 1 and 128")
+        return limit, choices
 
     def _add_output_token_moving_window(self, tokens, request=None):
-        # A single bounded history avoids allocating a window for every cap.
+        # Usage is the sum across choices, while the limit applies to each one.
         params = request.generation_params if request is not None else self.config.generation_params
-        self._output_tokens_window.append((self._output_limit(params), tokens))
+        limit, choices = self._output_limits(params)
+        self._output_tokens_window.append((limit, tokens / choices))
 
     def _output_tokens_moving_average(self, limit=None):
         samples = [tokens for cap, tokens in self._output_tokens_window if cap == limit]
-        if not samples and limit is not None:
-            # Higher limits are informative, but a low cap can censor long responses.
-            samples = [tokens for cap, tokens in self._output_tokens_window if cap is not None and cap > limit]
+        if not samples:
+            # A low cap can censor long completions. Only borrow history from
+            # rows with at least as much room to generate.
+            minimum = limit or _DEFAULT_LIMIT_HINT
+            samples = [tokens for cap, tokens in self._output_tokens_window if (cap or _DEFAULT_LIMIT_HINT) >= minimum]
         return sum(samples) / len(samples) if samples else 0
 
-    def estimate_output_tokens(self, limit=None):
-        """Bound the rolling estimate by the effective row or global maximum."""
-        if limit is None:
-            try:
-                limit = self._output_limit(self.config.generation_params)
-            except ValueError:
-                return 0
-        return min(limit or 4096, int(self._output_tokens_moving_average(limit)) or 512)
+    def estimate_output_tokens(self, params=None):
+        """Bound the per-choice estimate, then reserve all requested choices."""
+        try:
+            limit, choices = self._output_limits(self.config.generation_params if params is None else params)
+        except ValueError:
+            # The per-row handler reports invalid limits without retrying.
+            return 0
+        average = self._output_tokens_moving_average(limit) or 512
+        if limit is not None:
+            average = min(limit, average)
+        return math.ceil(choices * average)
 
     def estimate_request_tokens(self, request):
         """Leave invalid limits for the per-row handler without reserving tokens."""
-        try:
-            limit = self._output_limit(request.generation_params)
-        except ValueError:
+        output = self.estimate_output_tokens(request.generation_params)
+        if not output:
             return _TokenUsage()
         estimate = self.estimate_total_tokens(request.messages)
-        if limit is None:
-            return estimate
-        return _TokenUsage(input=estimate.input, output=self.estimate_output_tokens(limit))
+        return _TokenUsage(input=estimate.input, output=output)
 
     def _token_limits(self):
         # Assume a cold cache. Limits can arrive independently on different responses.
@@ -127,7 +137,7 @@ class FireworksOnlineRequestProcessor(OpenAIOnlineRequestProcessor):
 
     async def _fetch_response(self, request, session, status_tracker):
         try:
-            self._output_limit(request.api_specific_request)
+            self._output_limits(request.api_specific_request)
         except ValueError:
             request.attempts_left = 0
             raise

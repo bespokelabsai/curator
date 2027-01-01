@@ -177,7 +177,8 @@ def test_short_completions_do_not_reduce_long_row_reservations():
     processor._add_output_token_moving_window(2, short)
     processor._add_output_token_moving_window(2200, long)
     assert processor.estimate_request_tokens(long).output == 2000
-    assert processor.estimate_request_tokens(short).output == 1
+    # The mean is now just over one token, so reserve two whole tokens.
+    assert processor.estimate_request_tokens(short).output == 2
     assert len(processor._output_tokens_window) == processor._output_tokens_window.maxlen
 
 
@@ -199,6 +200,37 @@ def test_completion_limit_alias_and_higher_cap_fallback():
     assert processor.estimate_request_tokens(row).output == 1000
 
 
+def test_default_and_null_limits_share_history_without_inheriting_short_caps():
+    processor = LLM("fireworks/test")._request_processor
+    row = api_request(processor).generic_request
+    row.generation_params = {"max_completion_tokens": 4096}
+    processor._add_output_token_moving_window(1800, row)
+    row.generation_params = {}
+    assert processor.estimate_request_tokens(row).output == 1800
+
+    processor = LLM("fireworks/test", generation_params={"max_completion_tokens": 2})._request_processor
+    processor._add_output_token_moving_window(1)
+    row.generation_params = {"max_completion_tokens": None}
+    assert processor.estimate_request_tokens(row).output == 512
+    processor._add_output_token_moving_window(1500, row)
+    assert processor.estimate_request_tokens(row).output == 1500
+    assert processor.estimate_output_tokens() == 1
+
+
+def test_multichoice_usage_is_normalized_per_completion():
+    processor = LLM("fireworks/test")._request_processor
+    row = api_request(processor).generic_request
+    row.generation_params = {"max_completion_tokens": 256, "n": 8}
+    assert processor.estimate_request_tokens(row).output == 2048
+    processor._add_output_token_moving_window(1600, row)
+    assert processor.estimate_request_tokens(row).output == 1600
+    row.generation_params = {"max_tokens": 256}
+    assert processor.estimate_request_tokens(row).output == 200
+    processor._add_output_token_moving_window(100, row)
+    row.generation_params["n"] = 3
+    assert processor.estimate_request_tokens(row).output == 450
+
+
 def test_merged_global_limit_caps_the_rolling_estimate():
     llm = LLM("fireworks/test", generation_params={"max_tokens": 64_000})
     processor = llm._request_processor
@@ -213,7 +245,9 @@ def test_merged_global_limit_caps_the_rolling_estimate():
 
 @pytest.mark.parametrize(
     "params",
-    [{"max_tokens": value} for value in ("bad", -1, 1.5, True, {})] + [{"max_completion_tokens": -1}, {"max_tokens": 2, "max_completion_tokens": 5}],
+    [{"max_tokens": value} for value in ("bad", -1, 1.5, True, {})]
+    + [{"n": value} for value in (0, 129, "many", True)]
+    + [{"max_completion_tokens": -1}, {"max_tokens": 2, "max_completion_tokens": 5}],
 )
 @pytest.mark.asyncio
 async def test_invalid_limit_does_not_charge_capacity_or_retry(params):
@@ -223,7 +257,7 @@ async def test_invalid_limit_does_not_charge_capacity_or_retry(params):
     request.api_specific_request = processor.create_api_specific_request_online(request.generic_request)
     assert processor.estimate_request_tokens(request.generic_request) == _TokenUsage()
     session = Mock()
-    with pytest.raises(ValueError, match="max_tokens"):
+    with pytest.raises(ValueError, match="n must be" if "n" in params else "max_tokens"):
         await processor.call_single_request(request, session, OnlineStatusTracker())
     assert request.attempts_left == 0
     session.post.assert_not_called()
@@ -245,8 +279,8 @@ def test_malformed_limit_only_fails_its_row(tmp_path, monkeypatch):
     assert teacher._request_processor.tracker.num_tasks_failed == 1
     session.post.assert_called_once()
     assert session.post.call_args.kwargs["json"]["max_tokens"] == 16
-    assert teacher._request_processor.estimate_output_tokens(16) == 1
-    assert teacher._request_processor.estimate_output_tokens(4096) == 512
+    assert teacher._request_processor.estimate_output_tokens({"max_tokens": 16}) == 1
+    assert teacher._request_processor.estimate_output_tokens({"max_tokens": 4096}) == 512
 
 
 @pytest.mark.parametrize("manual", [False, True])
