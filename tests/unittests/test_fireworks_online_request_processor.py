@@ -151,15 +151,34 @@ async def test_overload_cooldown(monkeypatch, retry_after, expected):
 
 def test_row_output_estimate_overrides_global_limit():
     processor = LLM("fireworks/test", generation_params={"max_tokens": 1})._request_processor
-    processor._add_output_token_moving_window(2000)
     row = api_request(processor).generic_request
     assert processor.estimate_request_tokens(row).output == 1
     row.generation_params["max_tokens"] = 4096
+    processor._add_output_token_moving_window(2000, row)
     estimate = processor.estimate_request_tokens(row)
     assert estimate.output == 2000
     assert estimate.total == estimate.input + 2000
     row.generation_params["max_tokens"] = 2
     assert processor.estimate_request_tokens(row).output == 2
+
+
+def test_short_completions_do_not_reduce_long_row_reservations():
+    processor = LLM("fireworks/test", generation_params={"max_tokens": 4096})._request_processor
+    short = api_request(processor).generic_request
+    short.generation_params["max_tokens"] = 2
+    long = api_request(processor).generic_request
+    for _ in range(60):
+        processor._add_output_token_moving_window(1, short)
+    assert processor.estimate_request_tokens(short).output == 1
+    assert processor.estimate_request_tokens(long).output == 512
+
+    processor._add_output_token_moving_window(1800, long)
+    processor._add_output_token_moving_window(2, short)
+    long.generation_params["max_tokens"] = 4096
+    processor._add_output_token_moving_window(2200, long)
+    assert processor.estimate_request_tokens(long).output == 2000
+    assert processor.estimate_request_tokens(short).output == 1
+    assert len(processor._output_tokens_window) == processor._output_tokens_window.maxlen
 
 
 def test_merged_global_limit_caps_the_rolling_estimate():
@@ -205,6 +224,8 @@ def test_malformed_limit_only_fails_its_row(tmp_path, monkeypatch):
     assert teacher._request_processor.tracker.num_tasks_failed == 1
     session.post.assert_called_once()
     assert session.post.call_args.kwargs["json"]["max_tokens"] == 16
+    assert teacher._request_processor.estimate_output_tokens(16) == 1
+    assert teacher._request_processor.estimate_output_tokens(4096) == 512
 
 
 @pytest.mark.parametrize("manual", [False, True])

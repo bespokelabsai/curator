@@ -62,13 +62,24 @@ class FireworksOnlineRequestProcessor(OpenAIOnlineRequestProcessor):
     def _valid_limit(limit):
         return limit is None or (isinstance(limit, int) and not isinstance(limit, bool) and limit > 0)
 
+    def _add_output_token_moving_window(self, tokens, request=None):
+        # Keep a single bounded history even if every row has a different cap.
+        limit = request.generation_params.get("max_tokens") if request is not None else None
+        self._output_tokens_window.append((limit or self.config.generation_params.get("max_tokens"), tokens))
+
+    def _output_tokens_moving_average(self, limit=None):
+        # A completion constrained by a low cap cannot predict a longer row.
+        limit = limit or self.config.generation_params.get("max_tokens")
+        samples = [tokens for cap, tokens in self._output_tokens_window if cap == limit]
+        return sum(samples) / len(samples) if samples else 0
+
     def estimate_output_tokens(self, limit=None):
         """Bound the rolling estimate by the effective row or global maximum."""
         if limit is None:
             limit = self.config.generation_params.get("max_tokens")
         if not self._valid_limit(limit):
             return 0
-        return min(limit or 4096, int(self._output_tokens_moving_average()) or 512)
+        return min(limit or 4096, int(self._output_tokens_moving_average(limit)) or 512)
 
     def estimate_request_tokens(self, request):
         """Reserve no tokens for invalid requests. Report them inside the per-row handler."""

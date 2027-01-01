@@ -573,7 +573,7 @@ class BaseOnlineRequestProcessor(BaseRequestProcessor, ABC):
                 status_tracker.num_tasks_failed += 1
             return
         else:
-            self._add_output_token_moving_window(generic_response.token_usage.output)
+            self._add_output_token_moving_window(generic_response.token_usage.output, request.generic_request)
         finally:
             if self._semaphore:
                 self._semaphore.release()
@@ -593,7 +593,7 @@ class BaseOnlineRequestProcessor(BaseRequestProcessor, ABC):
         # Free the extra capacity blocked before request with actual consumed capacity.
         self._free_capacity(status_tracker, used_tokens, blocked_capacity)
 
-    def _add_output_token_moving_window(self, tokens):
+    def _add_output_token_moving_window(self, tokens, request: GenericRequest | None = None):
         self._output_tokens_window.append(tokens)
 
     def _output_tokens_moving_average(self):
