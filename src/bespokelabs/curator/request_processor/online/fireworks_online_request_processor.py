@@ -7,7 +7,7 @@ import random
 import time
 
 from bespokelabs.curator.request_processor.config import OnlineRequestProcessorConfig
-from bespokelabs.curator.request_processor.online.base_online_request_processor import RateLimitError
+from bespokelabs.curator.request_processor.online.base_online_request_processor import RateLimitError, RequestRejectedError
 from bespokelabs.curator.request_processor.online.openai_online_request_processor import OpenAIOnlineRequestProcessor
 from bespokelabs.curator.status_tracker.online_status_tracker import TokenLimitStrategy
 from bespokelabs.curator.types.token_usage import _TokenUsage
@@ -73,7 +73,9 @@ class FireworksOnlineRequestProcessor(OpenAIOnlineRequestProcessor):
             limit = alias
         if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0):
             raise ValueError("max_tokens or max_completion_tokens must be a positive integer")
-        choices = params.get("n", defaults.get("n", 1))
+        choices = params.get("n", defaults.get("n"))
+        if choices is None:
+            choices = 1
         if isinstance(choices, bool) or not isinstance(choices, int) or not 1 <= choices <= 128:
             raise ValueError("n must be an integer between 1 and 128")
         return limit, choices
@@ -90,7 +92,7 @@ class FireworksOnlineRequestProcessor(OpenAIOnlineRequestProcessor):
             # A low cap can censor long completions. Only borrow history from
             # rows with at least as much room to generate.
             minimum = limit or _DEFAULT_LIMIT_HINT
-            samples = [tokens for cap, tokens in self._output_tokens_window if (cap or _DEFAULT_LIMIT_HINT) >= minimum]
+            samples = [tokens for cap, tokens in self._output_tokens_window if cap is not None and cap >= minimum]
         return sum(samples) / len(samples) if samples else 0
 
     def estimate_output_tokens(self, params=None):
@@ -159,5 +161,6 @@ class FireworksOnlineRequestProcessor(OpenAIOnlineRequestProcessor):
                     status_tracker.time_of_last_rate_limit_error = time.time()
                     raise RateLimitError(f"Fireworks API error 429: {await response.text()}")
             if response.status != 200:
-                raise RuntimeError(f"Fireworks API error {response.status}: {await response.text()}")
+                error = RequestRejectedError if 400 <= response.status < 500 or response.status == 503 else RuntimeError
+                raise error(f"Fireworks API error {response.status}: {await response.text()}")
             return await response.json()

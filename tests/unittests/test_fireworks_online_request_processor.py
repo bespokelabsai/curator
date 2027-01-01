@@ -1,3 +1,4 @@
+import asyncio
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -215,6 +216,50 @@ def test_default_and_null_limits_share_history_without_inheriting_short_caps():
     processor._add_output_token_moving_window(1500, row)
     assert processor.estimate_request_tokens(row).output == 1500
     assert processor.estimate_output_tokens() == 1
+
+
+def test_unknown_model_defaults_do_not_predict_explicit_limits():
+    processor = LLM("fireworks/test")._request_processor
+    processor._add_output_token_moving_window(8)
+    assert processor.estimate_output_tokens() == 8
+    assert processor.estimate_output_tokens({"max_tokens": 1024}) == 512
+
+
+@pytest.mark.asyncio
+async def test_null_global_choice_count_uses_one_choice():
+    llm = LLM("fireworks/test", generation_params={"n": None})
+    processor = llm._request_processor
+    row = llm.prompt_formatter.create_generic_request({_INTERNAL_PROMPT_KEY: "hello"}, 0)
+    assert "n" not in row.generation_params
+    assert processor.estimate_request_tokens(row).output == 512
+    request = APIRequest(task_id=1, generic_request=row, api_specific_request=processor.create_api_specific_request_online(row), attempts_left=1)
+    await processor.call_single_request(request, session_returning(200, {}), OnlineStatusTracker())
+    processor._add_output_token_moving_window(30, row)
+    assert processor.estimate_request_tokens(row).output == 30
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", [400, 429, 503])
+@pytest.mark.parametrize("combined", [False, True])
+async def test_rejected_request_releases_original_reservation(code, combined, tmp_path):
+    params = {"max_tokens_per_minute": 4000} if combined else {"max_output_tokens_per_minute": 4000}
+    processor = LLM("fireworks/test", backend_params=params)._request_processor
+    request = api_request(processor)
+    request.generic_request.generation_params["n"] = 16
+    request.api_specific_request = processor.create_api_specific_request_online(request.generic_request)
+    tracker = OnlineStatusTracker(token_limit_strategy=processor.token_limit_strategy, max_tokens_per_minute=processor.max_tokens_per_minute)
+    tracker.update_cost_projection = Mock()
+    tracker.available_token_capacity = 4000 if combined else _TokenUsage(input=100_000, output=4000)
+    reserved = processor.estimate_request_tokens(request.generic_request)
+    assert reserved.output == 8192
+    tracker.consume_capacity(reserved)
+    processor._add_output_token_moving_window(10)
+    retries = asyncio.Queue()
+    await processor.handle_single_request_with_retries(
+        request, session_returning(code, {"Retry-After": "1"}), retries, str(tmp_path / "responses.jsonl"), tracker, reserved
+    )
+    assert retries.get_nowait() is request
+    assert tracker.available_token_capacity == (4000 if combined else _TokenUsage(input=100_000, output=4000))
 
 
 def test_multichoice_usage_is_normalized_per_completion():

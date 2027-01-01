@@ -32,7 +32,11 @@ from bespokelabs.curator.types.token_usage import _TokenUsage
 _MAX_OUTPUT_MVA_WINDOW = 50
 
 
-class RateLimitError(RuntimeError):
+class RequestRejectedError(RuntimeError):
+    """The provider rejected the request before generating a completion."""
+
+
+class RateLimitError(RequestRejectedError):
     """A response already counted against the provider's rate limit errors."""
 
 
@@ -533,6 +537,10 @@ class BaseOnlineRequestProcessor(BaseRequestProcessor, ABC):
             await self._viewer_client.log_cost_projection(status_tracker)
 
         except Exception as e:
+            if isinstance(e, RequestRejectedError) and blocked_capacity is not None:
+                # Release the original reservation before retrying. Concurrent
+                # completions may already have changed the rolling estimate.
+                self._free_capacity(status_tracker, _TokenUsage(), blocked_capacity)
             if not isinstance(e, RateLimitError):
                 status_tracker.num_other_errors += 1
             request.result.append(e)
