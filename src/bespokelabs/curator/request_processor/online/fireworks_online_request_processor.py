@@ -58,36 +58,48 @@ class FireworksOnlineRequestProcessor(OpenAIOnlineRequestProcessor):
         body["model"] = self.config.model
         return body
 
-    @staticmethod
-    def _valid_limit(limit):
-        return limit is None or (isinstance(limit, int) and not isinstance(limit, bool) and limit > 0)
+    def _output_limit(self, params):
+        if "max_tokens" not in params and "max_completion_tokens" not in params:
+            params = self.config.generation_params
+        limit = params.get("max_tokens")
+        alias = params.get("max_completion_tokens")
+        if alias is not None:
+            if limit is not None:
+                raise ValueError("Specify only one of max_tokens and max_completion_tokens")
+            limit = alias
+        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0):
+            raise ValueError("max_tokens or max_completion_tokens must be a positive integer")
+        return limit
 
     def _add_output_token_moving_window(self, tokens, request=None):
-        # Keep a single bounded history even if every row has a different cap.
-        limit = request.generation_params.get("max_tokens") if request is not None else None
-        self._output_tokens_window.append((limit or self.config.generation_params.get("max_tokens"), tokens))
+        # A single bounded history avoids allocating a window for every cap.
+        params = request.generation_params if request is not None else self.config.generation_params
+        self._output_tokens_window.append((self._output_limit(params), tokens))
 
     def _output_tokens_moving_average(self, limit=None):
-        # A completion constrained by a low cap cannot predict a longer row.
-        limit = limit or self.config.generation_params.get("max_tokens")
         samples = [tokens for cap, tokens in self._output_tokens_window if cap == limit]
+        if not samples and limit is not None:
+            # Higher limits are informative, but a low cap can censor long responses.
+            samples = [tokens for cap, tokens in self._output_tokens_window if cap is not None and cap > limit]
         return sum(samples) / len(samples) if samples else 0
 
     def estimate_output_tokens(self, limit=None):
         """Bound the rolling estimate by the effective row or global maximum."""
         if limit is None:
-            limit = self.config.generation_params.get("max_tokens")
-        if not self._valid_limit(limit):
-            return 0
+            try:
+                limit = self._output_limit(self.config.generation_params)
+            except ValueError:
+                return 0
         return min(limit or 4096, int(self._output_tokens_moving_average(limit)) or 512)
 
     def estimate_request_tokens(self, request):
-        """Reserve no tokens for invalid requests. Report them inside the per-row handler."""
-        limit = request.generation_params.get("max_tokens")
-        if not self._valid_limit(limit):
+        """Leave invalid limits for the per-row handler without reserving tokens."""
+        try:
+            limit = self._output_limit(request.generation_params)
+        except ValueError:
             return _TokenUsage()
         estimate = self.estimate_total_tokens(request.messages)
-        if limit is None or limit == self.config.generation_params.get("max_tokens"):
+        if limit is None:
             return estimate
         return _TokenUsage(input=estimate.input, output=self.estimate_output_tokens(limit))
 
@@ -114,9 +126,11 @@ class FireworksOnlineRequestProcessor(OpenAIOnlineRequestProcessor):
             await asyncio.sleep(remaining)
 
     async def _fetch_response(self, request, session, status_tracker):
-        if not self._valid_limit(request.api_specific_request.get("max_tokens")):
+        try:
+            self._output_limit(request.api_specific_request)
+        except ValueError:
             request.attempts_left = 0
-            raise ValueError("max_tokens must be a positive integer")
+            raise
         async with session.post(
             self.url, headers={"Authorization": f"Bearer {self.api_key}"}, json=request.api_specific_request, timeout=self.config.request_timeout
         ) as response:

@@ -167,6 +167,7 @@ def test_short_completions_do_not_reduce_long_row_reservations():
     short = api_request(processor).generic_request
     short.generation_params["max_tokens"] = 2
     long = api_request(processor).generic_request
+    long.generation_params["max_tokens"] = 4096
     for _ in range(60):
         processor._add_output_token_moving_window(1, short)
     assert processor.estimate_request_tokens(short).output == 1
@@ -174,11 +175,28 @@ def test_short_completions_do_not_reduce_long_row_reservations():
 
     processor._add_output_token_moving_window(1800, long)
     processor._add_output_token_moving_window(2, short)
-    long.generation_params["max_tokens"] = 4096
     processor._add_output_token_moving_window(2200, long)
     assert processor.estimate_request_tokens(long).output == 2000
     assert processor.estimate_request_tokens(short).output == 1
     assert len(processor._output_tokens_window) == processor._output_tokens_window.maxlen
+
+
+def test_completion_limit_alias_and_higher_cap_fallback():
+    processor = LLM("fireworks/test", generation_params={"max_completion_tokens": 4096})._request_processor
+    row = api_request(processor).generic_request
+    row.generation_params = {"max_tokens": 4096}
+    processor._add_output_token_moving_window(1800, row)
+    row.generation_params = {"max_completion_tokens": 2}
+    assert processor.estimate_request_tokens(row).output == 2
+    processor._add_output_token_moving_window(1, row)
+    assert processor.estimate_output_tokens() == 1800
+    row.generation_params = {"max_completion_tokens": 4096}
+    assert processor.estimate_request_tokens(row).output == 1800
+    row.generation_params = {"max_completion_tokens": 3072}
+    assert processor.estimate_request_tokens(row).output == 1800
+    processor._add_output_token_moving_window(1000, row)
+    row.generation_params = {"max_tokens": 3072}
+    assert processor.estimate_request_tokens(row).output == 1000
 
 
 def test_merged_global_limit_caps_the_rolling_estimate():
@@ -193,12 +211,15 @@ def test_merged_global_limit_caps_the_rolling_estimate():
     assert processor.estimate_request_tokens(row).output == 10
 
 
-@pytest.mark.parametrize("limit", ["bad", -1, 1.5, True, {}])
+@pytest.mark.parametrize(
+    "params",
+    [{"max_tokens": value} for value in ("bad", -1, 1.5, True, {})] + [{"max_completion_tokens": -1}, {"max_tokens": 2, "max_completion_tokens": 5}],
+)
 @pytest.mark.asyncio
-async def test_invalid_limit_does_not_charge_capacity_or_retry(limit):
+async def test_invalid_limit_does_not_charge_capacity_or_retry(params):
     processor = LLM("fireworks/test")._request_processor
     request = api_request(processor)
-    request.generic_request.generation_params["max_tokens"] = limit
+    request.generic_request.generation_params.update(params)
     request.api_specific_request = processor.create_api_specific_request_online(request.generic_request)
     assert processor.estimate_request_tokens(request.generic_request) == _TokenUsage()
     session = Mock()
