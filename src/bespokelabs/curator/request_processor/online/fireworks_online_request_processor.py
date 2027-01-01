@@ -58,17 +58,27 @@ class FireworksOnlineRequestProcessor(OpenAIOnlineRequestProcessor):
         body["model"] = self.config.model
         return body
 
-    def estimate_output_tokens(self):
-        """Reserve a rolling completion estimate bounded by the requested length."""
-        return min(self.config.generation_params.get("max_tokens") or 4096, int(self._output_tokens_moving_average()) or 512)
+    @staticmethod
+    def _valid_limit(limit):
+        return limit is None or (isinstance(limit, int) and not isinstance(limit, bool) and limit > 0)
+
+    def estimate_output_tokens(self, limit=None):
+        """Bound the rolling estimate by the effective row or global maximum."""
+        if limit is None:
+            limit = self.config.generation_params.get("max_tokens")
+        if not self._valid_limit(limit):
+            return 0
+        return min(limit or 4096, int(self._output_tokens_moving_average()) or 512)
 
     def estimate_request_tokens(self, request):
-        """Reserve the row's actual output limit when it overrides the global estimate."""
-        estimate = self.estimate_total_tokens(request.messages)
+        """Reserve no tokens for invalid requests. Report them inside the per-row handler."""
         limit = request.generation_params.get("max_tokens")
-        if limit is None:
+        if not self._valid_limit(limit):
+            return _TokenUsage()
+        estimate = self.estimate_total_tokens(request.messages)
+        if limit is None or limit == self.config.generation_params.get("max_tokens"):
             return estimate
-        return _TokenUsage(input=estimate.input, output=limit)
+        return _TokenUsage(input=estimate.input, output=self.estimate_output_tokens(limit))
 
     def _token_limits(self):
         # Assume a cold cache. Limits can arrive independently on different responses.
@@ -93,6 +103,9 @@ class FireworksOnlineRequestProcessor(OpenAIOnlineRequestProcessor):
             await asyncio.sleep(remaining)
 
     async def _fetch_response(self, request, session, status_tracker):
+        if not self._valid_limit(request.api_specific_request.get("max_tokens")):
+            request.attempts_left = 0
+            raise ValueError("max_tokens must be a positive integer")
         async with session.post(
             self.url, headers={"Authorization": f"Bearer {self.api_key}"}, json=request.api_specific_request, timeout=self.config.request_timeout
         ) as response:

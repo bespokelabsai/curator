@@ -1,7 +1,8 @@
 """Tests for FireworksTrainer."""
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
+from weakref import ref
 
 import pytest
 
@@ -109,6 +110,11 @@ class Tokenizer:
         return str(tokens[0])
 
 
+class ModelInput(list):
+    def to_ints(self):
+        return list(self)
+
+
 def datum(model_input, loss_fn_inputs):
     inputs = {k: SimpleNamespace(data=v) if isinstance(v, list) else v for k, v in loss_fn_inputs.items()}
     return SimpleNamespace(model_input=model_input, loss_fn_inputs=inputs)
@@ -128,7 +134,7 @@ def sdk(monkeypatch):
         AdamParams=SimpleNamespace,
         SamplingParams=SimpleNamespace,
         Datum=datum,
-        ModelInput=SimpleNamespace(from_ints=list),
+        ModelInput=SimpleNamespace(from_ints=ModelInput),
     )
     monkeypatch.setattr(fireworks_trainer_module, "_load_sdk", lambda: fake)
     return fake
@@ -225,9 +231,10 @@ def test_promotion_uses_exact_run(trainer, sdk, sample_data):
 def test_dpo(trainer, sdk):
     service = sdk.FiretitanServiceClient.return_value
     policy = service.create_lora_training_client.return_value
-    reference = service.create_reference_client.return_value
-    for client in [policy, reference]:
-        client.forward.return_value.result.return_value.loss_fn_outputs = [{"logprobs": SimpleNamespace(data=[-1.0] * 3)}] * 2
+    policy.save_weights_for_sampler.return_value.result.side_effect = [SimpleNamespace(path="initial"), SimpleNamespace(path="trained")]
+    reference = service.create_sampling_client.return_value
+    reference.compute_logprobs.return_value.result.return_value = [None, -2.0, -1.0, -1.0]
+    policy.forward.return_value.result.return_value.loss_fn_outputs = [{"logprobs": SimpleNamespace(data=[-1.0] * 3)}] * 2
     with trainer:
         result = trainer.train_dpo([{"prompt": "question", "chosen": "yes", "rejected": "no"}])
     assert result.final_loss == pytest.approx(0.69314718)
@@ -235,8 +242,25 @@ def test_dpo(trainer, sdk):
     assert objective == "cross_entropy"
     assert data[0].loss_fn_inputs["weights"].data == pytest.approx([0, 0.05, 0.05])
     assert data[1].loss_fn_inputs["weights"].data == pytest.approx([0, -0.05, -0.05])
-    reference.optim_step.assert_not_called()
+    assert result.weights_name == "trained"
+    assert policy.save_weights_for_sampler.call_args_list == [call("dpo-reference"), call("final")]
+    service.create_reference_client.assert_not_called()
+    service.create_sampling_client.assert_called_once_with(model_path="initial", tokenizer=trainer._tokenizer)
+    assert reference.compute_logprobs.call_args_list == [call([1, 2, 3, 4])] * 4
+    reference.close.assert_called_once()
     assert "grad_accumulation_normalization" not in policy.optim_step.call_args.kwargs
+
+
+@pytest.mark.parametrize("values", [[None, -1.0], [None, -1.0, None, -1.0], [None, -1.0, float("nan"), -1.0]])
+def test_dpo_rejects_invalid_reference_scores_and_releases_sampler(trainer, sdk, values):
+    service = sdk.FiretitanServiceClient.return_value
+    reference = service.create_sampling_client.return_value
+    reference.compute_logprobs.return_value.result.return_value = values
+    with pytest.raises(ValueError, match="reference log probability"):
+        trainer.train_dpo([{"prompt": "question", "chosen": "yes", "rejected": "no"}])
+    service.create_lora_training_client.return_value.optim_step.assert_not_called()
+    reference.close.assert_called_once()
+    service.delete_training_session.assert_called_once()
 
 
 def test_rl(trainer, sdk):
@@ -297,6 +321,29 @@ def test_validate_entire_sft_dataset_before_connecting(trainer, sdk, sample_data
     sdk.FiretitanServiceClient.assert_not_called()
 
 
+def test_sft_discards_validation_inputs_before_connecting(trainer, sdk, sample_data, monkeypatch):
+    inputs = []
+
+    def track_input(tokens):
+        model_input = ModelInput(tokens)
+        inputs.append(ref(model_input))
+        return model_input
+
+    def check_validation(**kwargs):
+        assert len(inputs) == len(sample_data)
+        assert all(item() is None for item in inputs)
+        return sdk.FiretitanServiceClient.return_value
+
+    sdk.ModelInput.from_ints = track_input
+    sdk.FiretitanServiceClient.side_effect = check_validation
+    formatter = Mock(wraps=trainer.format_example)
+    monkeypatch.setattr(trainer, "format_example", formatter)
+    with trainer:
+        trainer.train(iter(sample_data))
+    assert formatter.call_count == len(sample_data)
+    assert len(inputs) == len(sample_data) * (trainer.config.epochs + 1)
+
+
 def test_retry_session_cleanup(trainer, sdk, sample_data):
     service = sdk.FiretitanServiceClient.return_value
     service.delete_training_session.side_effect = [RuntimeError("unavailable"), None]
@@ -349,3 +396,38 @@ def test_multiturn_reasoning_template_preserves_historical_answers(trainer):
     )
     tokens, mask = trainer.data_formatter.training_tokens(example, ReasoningTokenizer())
     assert "".join(chr(t) for t, w in zip(tokens, mask, strict=True) if w) == "same|final|"
+
+
+@pytest.mark.parametrize("slow", [False, True])
+@pytest.mark.parametrize("suffix", [" <|eot_id|>", "\n|", ""])
+@pytest.mark.parametrize("ends_with_user", [False, True])
+def test_multiturn_masks_template_terminator_without_next_role(trainer, slow, suffix, ends_with_user):
+    class ChatTokenizer:
+        eos_token = "|"
+
+        def get_chat_template(self):
+            return "simple"
+
+        def apply_chat_template(self, messages, *, tokenize, add_generation_prompt):
+            chat = "".join(m["role"] + ":" + m["content"] + suffix for m in messages)
+            if suffix == " <|eot_id|>" and messages[-1]["role"] == "assistant":
+                chat += self.eos_token
+            return chat
+
+        def __call__(self, text, *, add_special_tokens, return_offsets_mapping=False):
+            if slow and return_offsets_mapping:
+                raise NotImplementedError("offsets unavailable")
+            encoded = {"input_ids": list(map(ord, text))}
+            if return_offsets_mapping:
+                encoded["offset_mapping"] = [(i, i + 1) for i in range(len(text))]
+            return encoded
+
+    turns = [("user", "question"), ("assistant", "first"), ("user", "next"), ("assistant", "last")]
+    if ends_with_user:
+        turns.append(("user", "more"))
+    example = TrainingExample.from_dict_messages([{"role": role, "content": text} for role, text in turns])
+    ids, mask = trainer.data_formatter.training_tokens(example, ChatTokenizer())
+    expected = "first" + suffix + "last" + suffix
+    if suffix == " <|eot_id|>" and not ends_with_user:
+        expected += ChatTokenizer.eos_token
+    assert "".join(chr(t) for t, w in zip(ids, mask, strict=True) if w) == expected

@@ -4,6 +4,7 @@ import pytest
 from multidict import CIMultiDict
 
 from bespokelabs.curator import LLM
+from bespokelabs.curator.constants import _INTERNAL_PROMPT_KEY
 from bespokelabs.curator.request_processor.online.base_online_request_processor import APIRequest
 from bespokelabs.curator.request_processor.online.fireworks_online_request_processor import FireworksOnlineRequestProcessor
 from bespokelabs.curator.status_tracker.online_status_tracker import OnlineStatusTracker, TokenLimitStrategy
@@ -155,10 +156,55 @@ def test_row_output_estimate_overrides_global_limit():
     assert processor.estimate_request_tokens(row).output == 1
     row.generation_params["max_tokens"] = 4096
     estimate = processor.estimate_request_tokens(row)
-    assert estimate.output == 4096
-    assert estimate.total == estimate.input + 4096
+    assert estimate.output == 2000
+    assert estimate.total == estimate.input + 2000
     row.generation_params["max_tokens"] = 2
     assert processor.estimate_request_tokens(row).output == 2
+
+
+def test_merged_global_limit_caps_the_rolling_estimate():
+    llm = LLM("fireworks/test", generation_params={"max_tokens": 64_000})
+    processor = llm._request_processor
+    row = llm.prompt_formatter.create_generic_request({_INTERNAL_PROMPT_KEY: "hello"}, 0)
+    assert row.generation_params["max_tokens"] == 64_000
+    assert processor.estimate_request_tokens(row).output == 512
+    processor._add_output_token_moving_window(24)
+    assert processor.estimate_request_tokens(row).output == 24
+    row.generation_params["max_tokens"] = 10
+    assert processor.estimate_request_tokens(row).output == 10
+
+
+@pytest.mark.parametrize("limit", ["bad", -1, 1.5, True, {}])
+@pytest.mark.asyncio
+async def test_invalid_limit_does_not_charge_capacity_or_retry(limit):
+    processor = LLM("fireworks/test")._request_processor
+    request = api_request(processor)
+    request.generic_request.generation_params["max_tokens"] = limit
+    request.api_specific_request = processor.create_api_specific_request_online(request.generic_request)
+    assert processor.estimate_request_tokens(request.generic_request) == _TokenUsage()
+    session = Mock()
+    with pytest.raises(ValueError, match="max_tokens"):
+        await processor.call_single_request(request, session, OnlineStatusTracker())
+    assert request.attempts_left == 0
+    session.post.assert_not_called()
+
+
+def test_malformed_limit_only_fails_its_row(tmp_path, monkeypatch):
+    class Teacher(LLM):
+        def prompt(self, row):
+            return row["question"]
+
+    monkeypatch.setenv("CURATOR_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("CURATOR_VIEWER", "false")
+    session = session_returning(200, {})
+    monkeypatch.setattr("aiohttp.ClientSession.post", session.post)
+    teacher = Teacher("fireworks/test", backend_params={"require_all_responses": False})
+    rows = [{"question": "invalid", "generation_params": '{"max_tokens": "bad"}'}, {"question": "valid", "generation_params": '{"max_tokens": 16}'}]
+    result = teacher(rows)
+    assert list(result.dataset["response"]) == ["{}"]
+    assert teacher._request_processor.tracker.num_tasks_failed == 1
+    session.post.assert_called_once()
+    assert session.post.call_args.kwargs["json"]["max_tokens"] == 16
 
 
 @pytest.mark.parametrize("manual", [False, True])

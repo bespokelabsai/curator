@@ -4,7 +4,7 @@ import math
 import re
 import time
 from collections.abc import Callable, Iterable
-from contextlib import closing
+from contextlib import ExitStack, closing
 from typing import Any
 
 from bespokelabs.curator.finetune.config import FireworksTrainerConfig
@@ -90,9 +90,25 @@ class FireworksTrainer(BaseTrainer):
         """Run supervised fine-tuning on chat rows with assistant-only loss."""
         return self._run(dataset, "sft", self._sft_step)
 
-    def _sft_step(self, data, step):
+    def _sft_step(self, examples, step):
+        data = [self._datum(example) for example in examples]
         metrics = self._client.forward_backward(data, "cross_entropy").result().metrics
         return metrics["loss:sum"] / metrics["response_tokens"], data
+
+    def _reference_logprobs(self, sampler, data):
+        # Samplers score full sequences. Restore the last target and drop the
+        # unscored first position to align with the policy's shifted targets.
+        pending = []
+        for datum in data:
+            tokens = datum.model_input.to_ints() + [datum.loss_fn_inputs["target_tokens"].data[-1]]
+            pending.append(sampler.compute_logprobs(self._sdk.ModelInput.from_ints(tokens)))
+        scores = []
+        for future, datum in zip(pending, data, strict=True):
+            values = future.result()[1:]
+            if len(values) != len(datum.loss_fn_inputs["target_tokens"].data) or any(v is None or not math.isfinite(v) for v in values):
+                raise ValueError("Expected a finite reference log probability for each target token")
+            scores.append(values)
+        return scores
 
     def train_dpo(self, dataset: Iterable[dict], *, beta: float = 0.1) -> TrainingResult:
         """Optimize preferences from rows with prompt, chosen and rejected strings."""
@@ -103,16 +119,20 @@ class FireworksTrainer(BaseTrainer):
         def dpo_step(batch, step):
             nonlocal reference
             if reference is None:
-                reference = self._service.create_reference_client(base_model=self.config.qualified_base_model)
+                # Serverless rejects rank-zero reference clients. Freeze the
+                # initial policy once and reuse it across batches and epochs.
+                path = self._save_snapshot("dpo-reference")
+                reference = self._service.create_sampling_client(model_path=path, tokenizer=self._tokenizer)
+                stack.callback(reference.close)
             data = [
                 self._datum(TrainingExample.from_dict_messages([{"role": "user", "content": row["prompt"]}, {"role": "assistant", "content": row[key]}]))
                 for row in batch
                 for key in ("chosen", "rejected")
             ]
-            base = reference.forward(data, "cross_entropy").result().loss_fn_outputs
+            base = self._reference_logprobs(reference, data)
             policy = self._client.forward(data, "cross_entropy").result().loss_fn_outputs
             ratios = [
-                sum((p - r) * w for p, r, w in zip(current["logprobs"].data, frozen["logprobs"].data, datum.loss_fn_inputs["weights"].data, strict=True))
+                sum((p - r) * w for p, r, w in zip(current["logprobs"].data, frozen, datum.loss_fn_inputs["weights"].data, strict=True))
                 for current, frozen, datum in zip(policy, base, data, strict=True)
             ]
             losses, weighted = [], []
@@ -134,7 +154,8 @@ class FireworksTrainer(BaseTrainer):
             self._client.forward_backward(weighted, "cross_entropy").result()
             return sum(losses) / len(losses), data
 
-        return self._run(dataset, "dpo", dpo_step)
+        with ExitStack() as stack:
+            return self._run(dataset, "dpo", dpo_step)
 
     def train_rl(self, dataset: Iterable[dict], reward_fn: Callable[[dict, str], float], *, num_samples: int = 4, max_tokens: int = 512) -> TrainingResult:
         """Sample responses per prompt and train with group-centered rewards."""
@@ -189,7 +210,11 @@ class FireworksTrainer(BaseTrainer):
         self._snapshot = self._output_model = None
         self._saved_names.clear()
         start = time.monotonic()
-        rows = dataset if isinstance(dataset, list) else list(dataset)
+        if objective == "sft":
+            # Keep the formatted text so custom formatters run only once.
+            rows = [self.format_example(row) for row in dataset]
+        else:
+            rows = dataset if isinstance(dataset, list) else list(dataset)
         if not rows:
             raise ValueError("Training dataset cannot be empty")
         metadata = {"provider": "fireworks", "mock": self.is_mock, "base_model": self.config.qualified_base_model, "objective": objective}
@@ -198,15 +223,15 @@ class FireworksTrainer(BaseTrainer):
         if self.is_mock:
             if objective != "sft":
                 raise ValueError("Set FIREWORKS_API_KEY for DPO and RL training")
-            for row in rows:
-                self.format_example(row)
             self._output_model = f"mock://fireworks/{self.config.display_name}"
         else:
             try:
                 self._load_dependencies()
                 if objective == "sft":
-                    # Complete local validation before allocating a training slot.
-                    rows = [self._datum(self.format_example(row)) for row in rows]
+                    # Validate before allocating a slot, discarding token arrays
+                    # until the corresponding batch is ready for training.
+                    for example in rows:
+                        self._datum(example)
                 self._connect()
                 metadata.update(session_id=self._service.training_session_id, run_id=self._client.run_id)
                 adam = self._sdk.AdamParams(learning_rate=self.config.learning_rate or 1e-4)
@@ -222,6 +247,7 @@ class FireworksTrainer(BaseTrainer):
                             self._client.optim_step(adam).result()
                         losses.append(float(loss))
                         tokens += sum(len(d.loss_fn_inputs["target_tokens"].data) for d in data)
+                        del data
                 self._snapshot = self._save_snapshot("final")
                 metadata["snapshot"] = self._snapshot
                 self._output_model = self._snapshot

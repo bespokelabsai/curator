@@ -431,7 +431,7 @@ with curator.FireworksTrainer(config) as trainer:
 ### Training options
 
 - `train(rows)` applies supervised loss to assistant tokens. Override `format_example` for [custom input formats](examples/fireworks/custom_trainer_example.py).
-- `train_dpo(rows, beta=0.1)` takes `prompt`, `chosen`, and `rejected` strings per row. It compares the policy against a frozen base model.
+- `train_dpo(rows, beta=0.1)` takes `prompt`, `chosen`, and `rejected` strings per row. Curator saves the initial policy as a frozen snapshot and uses its sampler to score both responses throughout training.
 - `train_rl(rows, reward_fn, num_samples=4)` takes rows with a `prompt` string. The callback receives the row and decoded answer and returns a numeric reward. Curator subtracts each prompt's mean reward and trains on the sampled responses with importance sampling. Each optimizer step saves a sampler snapshot.
 - Each training call starts a new run. Choose a [supported serverless LoRA model](https://docs.fireworks.ai/fine-tuning/training-api/serverless) and its matching chat tokenizer. You can also pass a tokenizer object to `FireworksTrainer(config, tokenizer=...)`.
 - Inference, training, and sampling may incur charges. For an eligible model, set `training_tier="free"` or `FIREWORKS_TRAINING_TIER=free`. Check [current free training terms](https://docs.fireworks.ai/fine-tuning/training-api/free-training) before running. The teacher uses the separately billed inference API.
@@ -439,7 +439,7 @@ with curator.FireworksTrainer(config) as trainer:
 
 ### Migrating from managed fine-tuning
 
-Pass chat rows directly to the trainer. Curator prepares and validates all SFT examples locally before opening a training session, then sends batches to the Training API. `batch_size` now counts rows per optimizer step (default 4), and the default learning rate is `1e-4`. Remove managed-job polling, early stopping, account and deployment settings. Full-parameter training is unavailable on serverless.
+Pass chat rows directly to the trainer. Curator formats and validates all SFT examples locally before opening a training session. It keeps the formatted text in memory and tokenizes each batch again at training time. `batch_size` now counts rows per optimizer step (default 4), and the default learning rate is `1e-4`. Remove managed-job polling, early stopping, account and deployment settings. Full-parameter training is unavailable on serverless.
 
 By default, `weights_name` identifies a sampler snapshot. To promote it to a Fireworks model, set `output_model` to a short model ID. Sampling uses the snapshot in either case. Use a context manager to release the training slot and sampler. If session deletion fails, call `trainer.close()` again to retry. If promotion fails, `trainer.output_model` retains the snapshot path and the exception includes the session and run IDs.
 
