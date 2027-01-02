@@ -180,9 +180,7 @@ class BaseRequestProcessor(ABC):
                     incomplete_files.append(i)
                     continue
 
-                with open(req_f, "r") as f:
-                    data = f.read()
-                num_jobs = len(data.splitlines())
+                num_jobs = self._count_file_lines(req_f)
 
                 with open(meta_f, "r") as f:
                     metadata = json.load(f)
@@ -347,12 +345,27 @@ class BaseRequestProcessor(ABC):
         generation_params_per_row = "generation_params" in dataset.column_names
         if self.prompt_formatter.generation_params and generation_params_per_row:
             logger.warning("Found both default and row-level generation_params. Collided keys will follow values in row-level config.")
+        chunk_parts: list[str] = []
+        chunk_size = 0
+        write_chunk_size = 512 * 1024
         async with aiofiles.open(request_file, "w") as f:
             for idx, dataset_row in enumerate(dataset):
                 dataset_row_idx = idx + start_idx
                 # Get the generic request from the map function
                 request = self.prompt_formatter.create_generic_request(dataset_row, dataset_row_idx, generation_params_per_row)
-                await f.write(json.dumps(request.model_dump(), default=str) + "\n")
+                try:
+                    serialized = request.model_dump_json()
+                except (TypeError, ValueError):
+                    serialized = json.dumps(request.model_dump(), default=str)
+                chunk_parts.append(serialized)
+                chunk_size += len(serialized) + 1
+                if chunk_size >= write_chunk_size:
+                    await f.write("\n".join(chunk_parts) + "\n")
+                    chunk_parts.clear()
+                    chunk_size = 0
+
+            if chunk_parts:
+                await f.write("\n".join(chunk_parts) + "\n")
 
         num_requests = end_idx - start_idx
         metadata_dict = {"num_jobs": num_requests}
@@ -610,6 +623,95 @@ class BaseRequestProcessor(ABC):
 
         return response, True
 
+    @staticmethod
+    def _count_file_lines(filepath: str, chunk_size: int = 1024 * 1024) -> int:
+        """Count lines in a file using fixed-size binary chunks."""
+        total_bytes = 0
+        newline_count = 0
+        last_byte = None
+        with open(filepath, "rb") as f:
+            while chunk := f.read(chunk_size):
+                total_bytes += len(chunk)
+                newline_count += chunk.count(b"\n")
+                last_byte = chunk[-1]
+        if total_bytes == 0:
+            return 0
+        return newline_count if last_byte == 10 else newline_count + 1
+
+    @staticmethod
+    def _validate_response_line_fast(raw_line: bytes) -> tuple[bool, int | None, int]:
+        """Validate a serialized GenericResponse JSONL line without constructing full Pydantic models."""
+        if not raw_line.strip():
+            return False, None, 0
+        try:
+            payload = json.loads(raw_line)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return False, None, 0
+
+        if not isinstance(payload, dict):
+            return False, None, 0
+
+        if (
+            "response_message" not in payload
+            or "response_errors" not in payload
+            or "raw_response" not in payload
+            or "generic_request" not in payload
+            or "created_at" not in payload
+            or "finished_at" not in payload
+        ):
+            return False, None, 0
+
+        raw_response = payload["raw_response"]
+        if raw_response is not None and not isinstance(raw_response, dict):
+            return False, None, 0
+
+        response_errors = payload["response_errors"]
+        if response_errors is not None and not isinstance(response_errors, list):
+            return False, None, 0
+
+        for ts_field in ("created_at", "finished_at"):
+            ts = payload[ts_field]
+            if not isinstance(ts, str) and (isinstance(ts, bool) or not isinstance(ts, (int, float))):
+                return False, None, 0
+
+        generic_request = payload["generic_request"]
+        if not isinstance(generic_request, dict):
+            return False, None, 0
+
+        if (
+            not isinstance(generic_request.get("model"), str)
+            or not isinstance(generic_request.get("messages"), list)
+            or not isinstance(generic_request.get("original_row"), dict)
+        ):
+            return False, None, 0
+
+        row_id = generic_request.get("original_row_idx")
+        if isinstance(row_id, bool) or not isinstance(row_id, int):
+            return False, None, 0
+
+        parsed = payload.get("parsed_response_message")
+        if parsed is not None and not isinstance(parsed, list):
+            return False, None, 0
+
+        if response_errors or payload["response_message"] is None:
+            return False, None, 0
+
+        return True, row_id, len(parsed) if parsed else 0
+
+    @staticmethod
+    def _copy_prefix_bytes(src_path: str, dst_file, num_bytes: int, chunk_size: int = 1024 * 1024) -> None:
+        """Copy the leading num_bytes from src_path into an open binary dst_file."""
+        if num_bytes <= 0:
+            return
+        with open(src_path, "rb") as prefix_file:
+            remaining = num_bytes
+            while remaining > 0:
+                chunk = prefix_file.read(min(chunk_size, remaining))
+                if not chunk:
+                    break
+                dst_file.write(chunk)
+                remaining -= len(chunk)
+
     def validate_existing_response_file(self, response_file: str) -> t.Union[set[int], int]:
         """Parse an existing response file to identify completed requests and removes failed requests.
 
@@ -631,26 +733,62 @@ class BaseRequestProcessor(ABC):
         logger.debug(f"Removing all failed requests from {response_file} so they can be retried")
         temp_filepath = response_file + ".temp"
 
-        with open(response_file, "r") as input_file, open(temp_filepath, "w") as output_file:
-            for line in input_file:
-                response, is_valid = self._get_validated_response(line)
-                if not response:
-                    parsing_error_responses += 1
-                    continue
-                row_id = response.generic_request.original_row_idx
-                if response.parsed_response_message:
-                    completed_parsed_responses += len(response.parsed_response_message)
-                if is_valid:
-                    completed_request_ids.add(row_id)
-                    output_file.write(line)
-                else:
-                    failed_request_ids.add(row_id)
+        use_fast_path = type(self)._get_validated_response is BaseRequestProcessor._get_validated_response
+        needs_rewrite = False
+        output_file = None
+        io_chunk_size = 1024 * 1024
+        try:
+            with open(response_file, "rb") as input_file:
+                line_offset = 0
+                while raw_line := input_file.readline():
+                    next_offset = line_offset + len(raw_line)
+                    if use_fast_path:
+                        is_valid, row_id, parsed_count = self._validate_response_line_fast(raw_line)
+                        if is_valid:
+                            completed_request_ids.add(row_id)
+                            completed_parsed_responses += parsed_count
+                            if output_file is not None:
+                                output_file.write(raw_line)
+                        else:
+                            parsing_error_responses += 1
+                            needs_rewrite = True
+                    else:
+                        line = raw_line.decode("utf-8", errors="replace")
+                        response, is_valid = self._get_validated_response(line)
+                        if not response:
+                            parsing_error_responses += 1
+                            needs_rewrite = True
+                        else:
+                            row_id = response.generic_request.original_row_idx
+                            if response.parsed_response_message:
+                                completed_parsed_responses += len(response.parsed_response_message)
+                            if is_valid:
+                                completed_request_ids.add(row_id)
+                                if output_file is not None:
+                                    output_file.write(raw_line)
+                            else:
+                                failed_request_ids.add(row_id)
+                                needs_rewrite = True
+
+                    if needs_rewrite and output_file is None:
+                        output_file = open(temp_filepath, "wb", buffering=io_chunk_size)
+                        self._copy_prefix_bytes(response_file, output_file, line_offset, io_chunk_size)
+                    line_offset = next_offset
+
+            if needs_rewrite and output_file is not None:
+                output_file.close()
+                output_file = None
+                os.replace(temp_filepath, response_file)
+        finally:
+            if output_file is not None:
+                output_file.close()
+                if os.path.exists(temp_filepath):
+                    os.remove(temp_filepath)
 
         logger.info(
             f"Found {len(completed_request_ids)} successful requests and {len(failed_request_ids)} "
             f"previously failed requests and {parsing_error_responses} parsing errors in {response_file}"
         )
-        os.replace(temp_filepath, response_file)
 
         return completed_request_ids, completed_parsed_responses
 
