@@ -250,3 +250,95 @@ def test_code_execution_tracker_error_handling():
     current_time = time.time()
     tracker.time_of_last_rate_limit_error = current_time
     assert tracker.time_of_last_rate_limit_error == current_time
+
+
+def test_code_execution_tracker_default_capacity_and_underflow():
+    """Fresh instances have capacity without AttributeError and free_capacity clamps at 0."""
+    tracker = CodeExecutionStatusTracker()
+    assert tracker.max_requests_per_minute is None
+    assert tracker.has_capacity() is True
+
+    tracker.free_capacity()
+    tracker.free_capacity()
+    assert tracker.num_tasks_in_progress == 0
+
+    bounded = CodeExecutionStatusTracker(max_requests_per_minute=2)
+    assert bounded.has_capacity() is True
+    bounded.consume_capacity()
+    assert bounded.has_capacity() is True
+    bounded.consume_capacity()
+    assert bounded.has_capacity() is False
+    bounded.free_capacity()
+    bounded.free_capacity()
+    bounded.free_capacity()
+    assert bounded.num_tasks_in_progress == 0
+    assert bounded.has_capacity() is True
+
+
+def test_code_execution_tracker_unstarted_and_idempotent_lifecycle():
+    """Calling update_stats/stop_tracker before start or twice after start must not fail."""
+    output = StringIO()
+    console = Console(file=output, width=200, force_terminal=True)
+
+    tracker = CodeExecutionStatusTracker(total_requests=10)
+    tracker.update_stats()
+    tracker.stop_tracker()
+    assert output.getvalue() == ""
+
+    tracker.start_tracker(console)
+    tracker.num_tasks_succeeded = 3
+    tracker.update_stats()
+    tracker.stop_tracker()
+    first_output = output.getvalue()
+    assert first_output.count("Final Statistics") == 1
+
+    # Idempotent second stop and post-stop update_stats
+    tracker.stop_tracker()
+    tracker.update_stats()
+    assert output.getvalue() == first_output
+
+
+def test_code_execution_tracker_restart_clears_existing_live_display():
+    """Restarting a tracker or reusing a console with an active Live display must not raise LiveError."""
+    output = StringIO()
+    console = Console(file=output, width=200, force_terminal=True, color_system=None)
+
+    tracker = CodeExecutionStatusTracker(total_requests=5)
+    tracker.start_tracker(console)
+    tracker.num_tasks_succeeded = 2
+    tracker.update_stats()
+
+    # Restart on the same console without stopping first
+    tracker.start_tracker(console)
+    tracker.num_tasks_succeeded = 4
+    tracker.update_stats()
+    tracker.stop_tracker()
+
+    assert output.getvalue().count("Final Statistics") == 1
+
+
+def test_code_execution_tracker_skips_redundant_progress_updates(monkeypatch):
+    """Identical rendered states skip redundant Rich progress updates."""
+    output = StringIO()
+    console = Console(file=output, width=200, force_terminal=True, color_system=None)
+
+    tracker = CodeExecutionStatusTracker(total_requests=10)
+    tracker.start_tracker(console)
+    tracker.start_time = time.time() - 60.0
+    tracker.num_tasks_started = 5
+    tracker.num_tasks_succeeded = 5
+
+    update_calls = 0
+    orig_update = tracker._progress.update
+
+    def counted_update(*args, **kwargs):
+        nonlocal update_calls
+        update_calls += 1
+        return orig_update(*args, **kwargs)
+
+    monkeypatch.setattr(tracker._progress, "update", counted_update)
+    for _ in range(20):
+        tracker.update_stats()
+    assert update_calls == 1
+
+    tracker.stop_tracker()
