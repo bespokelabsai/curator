@@ -1,3 +1,4 @@
+import datetime
 import json
 import uuid
 
@@ -79,12 +80,9 @@ class MistralBatchRequestProcessor(BaseBatchRequestProcessor):
         if f"mistral/{self.prompt_formatter.model_name}" in model_cost:
             self.tracker.input_cost_per_million = (model_cost["mistral/" + self.prompt_formatter.model_name]["input_cost_per_token"] * 1_000_000) * 0.5
             self.tracker.output_cost_per_million = (model_cost["mistral/" + self.prompt_formatter.model_name]["output_cost_per_token"] * 1_000_000) * 0.5
-
+            self.tracker.start_tracker(self._tracker_console)
         else:
             super().set_model_cost()
-
-        # Start the tracker with the console from constructor
-        self.tracker.start_tracker(self._tracker_console)
 
     def parse_api_specific_request_counts(self, mistral_batch_object: BatchJobOut) -> GenericBatchRequestCounts:
         """Convert Mistral-specific request counts to generic format.
@@ -135,9 +133,9 @@ class MistralBatchRequestProcessor(BaseBatchRequestProcessor):
         Reference: Mistral client-python: https://github.com/mistralai/client-python/blob/main/docs/models/batchjobout.md
         """
         if MistralProgressStates.has_value(mistral_batch_object.status):
-            status = GenericBatchStatus.SUBMITTED
+            status = GenericBatchStatus.SUBMITTED.value
         elif MistralFinishedStates.has_value(mistral_batch_object.status):
-            status = GenericBatchStatus.FINISHED
+            status = GenericBatchStatus.FINISHED.value
         else:
             raise ValueError(f"Unknown batch status: {mistral_batch_object.status}")
 
@@ -177,8 +175,19 @@ class MistralBatchRequestProcessor(BaseBatchRequestProcessor):
         """
         finish_reason = "unknown"
         if raw_response["response"]["status_code"] != 200:
+            status_code = raw_response["response"]["status_code"]
+            error_obj = raw_response.get("error")
+            detail_obj = raw_response.get("detail")
+            if isinstance(error_obj, dict) and error_obj.get("message"):
+                error_message = str(error_obj["message"])
+            elif isinstance(detail_obj, dict) and detail_obj.get("msg"):
+                error_message = str(detail_obj["msg"])
+            elif isinstance(error_obj, str):
+                error_message = error_obj
+            else:
+                error_message = f"HTTP {status_code}"
             response_message = None
-            response_errors = raw_response["detail"]["msg"]
+            response_errors = [error_message]
             token_usage = None
             cost = None
         else:
@@ -195,6 +204,7 @@ class MistralBatchRequestProcessor(BaseBatchRequestProcessor):
             cost = self._cost_processor.cost(model="mistral/" + self.config.model, prompt=str(generic_request.messages), completion=response_message)
 
         finish_reason = map_finish_reason(finish_reason)
+        finished_at = batch.finished_at or datetime.datetime.now(tz=batch.created_at.tzinfo)
         generic_response = GenericResponse(
             response_message=response_message,
             response_errors=response_errors,
@@ -202,7 +212,7 @@ class MistralBatchRequestProcessor(BaseBatchRequestProcessor):
             raw_request=None,
             generic_request=generic_request,
             created_at=batch.created_at,
-            finished_at=batch.finished_at,
+            finished_at=finished_at,
             token_usage=token_usage,
             response_cost=cost,
             finish_reason=finish_reason,
@@ -299,10 +309,11 @@ class MistralBatchRequestProcessor(BaseBatchRequestProcessor):
         Side Effects:
             - Updates tracker with submitted batch status
         """
-        file_content = self.create_batch_file(requests)
-        batch_file = await self.upload_batch_file(file_content)
-        batch = await self.create_batch(batch_file.id, metadata)
-        return self.parse_api_specific_batch_object(batch, metadata.get("request_file"))
+        async with self.semaphore:
+            file_content = self.create_batch_file(requests)
+            batch_file = await self.upload_batch_file(file_content)
+            batch = await self.create_batch(batch_file.id, metadata)
+            return self.parse_api_specific_batch_object(batch, metadata.get("request_file"))
 
     async def retrieve_batch(self, batch: GenericBatch) -> GenericBatch:
         """Retrieve current status of a batch from Mistral's API.
@@ -391,13 +402,14 @@ class MistralBatchRequestProcessor(BaseBatchRequestProcessor):
 
         """
         try:
-            if MistralFinishedStates.has_value(batch.status):
+            if batch.is_finished or MistralFinishedStates.has_value(batch.raw_status):
                 logger.warning(f"Batch {batch.id} is already finished, cannot cancel.")
-                return self.parse_api_specific_batch_object(batch, request_file=batch.request_file)
+                return batch
             else:
-                batch = self.client.batch.jobs.cancel(job_id=batch.id)
-                logger.info(f"Successfully cancelled batch: {batch.id}")
-                return self.parse_api_specific_batch_object(batch, request_file=batch.request_file)
+                async with self.semaphore:
+                    cancelled_batch = self.client.batch.jobs.cancel(job_id=batch.id)
+                logger.info(f"Successfully cancelled batch: {cancelled_batch.id}")
+                return self.parse_api_specific_batch_object(cancelled_batch, request_file=batch.request_file)
         except Exception as e:
             logger.error(f"Failed to cancel batch: {e}")
             raise
