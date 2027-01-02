@@ -4,6 +4,7 @@ import os
 import time
 import typing as t
 import uuid
+import weakref
 
 import httpx
 import requests
@@ -42,6 +43,7 @@ class Client:
         self._hosted = self._hosted or hosted
         self.semaphore = asyncio.Semaphore(N_CONCURRENT_VIEWER_REQUESTS)
         self._async_client = None
+        self._async_client_loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] | None = None
         self.api_key = os.environ.get("BESPOKE_API_KEY")
         if self.api_key:
             logger.info("Authenticated with Curator API key")
@@ -141,10 +143,22 @@ class Client:
             logger.warning(f"Failed to create session: {response.status_code}, {response.text}")
             return str(uuid.uuid4().hex)
 
+    def _get_async_client(self) -> httpx.AsyncClient:
+        """Return an AsyncClient bound to the currently running event loop."""
+        current_loop = asyncio.get_running_loop()
+        bound_loop = self._async_client_loop_ref() if self._async_client_loop_ref is not None else None
+        if self._async_client is None or bound_loop is not current_loop or getattr(self._async_client, "is_closed", False):
+            self._async_client = httpx.AsyncClient()
+            self._async_client_loop_ref = weakref.ref(current_loop)
+        return self._async_client
+
     async def _update_state(self):
-        if self._refused:
+        if self._refused or not self.session:
             return
-        async with httpx.AsyncClient() as client:
+        async with self.semaphore:
+            if self._refused or not self.session:
+                return
+            client = self._get_async_client()
             response = await client.put(f"{BASE_CLIENT_URL}/sessions/{self.session}", json={"status": self._state}, headers=self._write_headers())
         self._check_write(response, "update session status")
 
@@ -171,52 +185,51 @@ class Client:
 
     async def stream_response(self, response_data: str, idx: int):
         """Streams the response data to the server."""
-        if not self._hosted and not self.session:
+        if not self.session or self._refused:
             return
-        if self._refused:
-            return
-        if self._async_client is None:
-            self._async_client = httpx.AsyncClient()
 
         response_data = json.dumps({"response_data": response_data})
         async with self.semaphore:
-            # A row that waited here while another was refused sends nothing.
-            if self._refused:
+            # A row that waited here while another was refused or session cleared sends nothing.
+            if not self.session or self._refused:
                 return
-            response = await self._async_client.post(
-                f"{BASE_CLIENT_URL}/sessions/{self.session}/responses/{idx}", data=response_data, headers=self._write_headers()
-            )
+            client = self._get_async_client()
+            response = await client.post(f"{BASE_CLIENT_URL}/sessions/{self.session}/responses/{idx}", data=response_data, headers=self._write_headers())
 
         self._check_write(response, "stream response to curator Viewer")
 
     async def close(self):
         """Close the client."""
-        if self._async_client:
-            await self._async_client.aclose()
+        client = self._async_client
+        client_loop_ref = self._async_client_loop_ref
+        self._async_client = None
+        self._async_client_loop_ref = None
+        if client is None:
+            return
+        current_loop = asyncio.get_running_loop()
+        bound_loop = client_loop_ref() if client_loop_ref is not None else None
+        if bound_loop is current_loop and not getattr(client, "is_closed", False):
+            await client.aclose()
 
     async def log_cost_projection(self, status_tracker, force_log: bool = False):
         """Log the cost projection to the server."""
-        if not self._hosted and not self.session:
+        if not self.session or self._refused:
             return
-        if self._refused:
+        # Fast-path throttle check before waiting on the semaphore.
+        if (time.time() - self._last_cost_projection_time) < 10 and not force_log:
             return
-        # Track the last time we sent a cost projection
-        current_time = time.time()
-
-        if (current_time - self._last_cost_projection_time) < 10 and not force_log:
-            return
-
-        if self._async_client is None:
-            self._async_client = httpx.AsyncClient()
 
         info = status_tracker.cost_info()
 
         async with self.semaphore:
-            if self._refused:
+            if not self.session or self._refused:
                 return
-            response = await self._async_client.put(f"{BASE_CLIENT_URL}/sessions/{self.session}", json=info, headers=self._write_headers())
+            # Re-check under the semaphore so concurrent completions do not fire a burst of PUTs.
+            current_time = time.time()
+            if (current_time - self._last_cost_projection_time) < 10 and not force_log:
+                return
+            self._last_cost_projection_time = current_time
+            client = self._get_async_client()
+            response = await client.put(f"{BASE_CLIENT_URL}/sessions/{self.session}", json=info, headers=self._write_headers())
 
         self._check_write(response, "log cost projection")
-
-        # Update the last projection time
-        self._last_cost_projection_time = current_time
