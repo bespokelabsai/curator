@@ -64,6 +64,13 @@ class BaseCodeExecutionBackend:
         """Execute a single request."""
         pass
 
+    @staticmethod
+    def _response_file_for_request_file(request_file: str) -> str:
+        request_dir = os.path.dirname(request_file)
+        request_filename = os.path.basename(request_file)
+        response_filename = request_filename.replace("requests_", "responses_")
+        return os.path.join(request_dir, response_filename)
+
     @abstractmethod
     def requests_to_responses(self, execution_request_files: list[str]) -> None:
         """Process request files and generate responses.
@@ -72,7 +79,7 @@ class BaseCodeExecutionBackend:
             execution_request_files: List of paths to request files to process
         """
         for request_file in execution_request_files:
-            response_file = request_file.replace("requests_", "responses_")
+            response_file = self._response_file_for_request_file(request_file)
             run_in_event_loop(
                 self.process_requests_from_file(
                     execution_request_filepath=request_file,
@@ -145,8 +152,7 @@ class BaseCodeExecutionBackend:
 
                 pending_requests.append(task)
 
-                # status_tracker.num_tasks_started += 1
-                # status_tracker.num_tasks_in_progress += 1
+                status_tracker.num_tasks_started += 1
 
             # Wait for all tasks to complete
             if pending_requests:
@@ -256,6 +262,10 @@ class BaseCodeExecutionBackend:
                 ).model_dump()
 
                 await self.append_execution_response(execution_response, response_file)
+
+                status_tracker.num_tasks_in_progress -= 1
+                status_tracker.num_tasks_failed += 1
+                status_tracker.update_stats()
 
     def run(
         self,
@@ -472,83 +482,92 @@ class BaseCodeExecutionBackend:
         )
 
         # Process all response files
+        import shutil
+        import tempfile
+
+        from datasets.arrow_writer import ArrowWriter
+
         total_responses_count = 0
+        output_rows_count = 0
         failed_responses_count = 0
         error_sample = []
         dataset_file = os.path.join(self.working_dir, f"{all_func_hash_hash}.arrow")
-        from datasets.arrow_writer import ArrowWriter
 
-        with ArrowWriter(path=dataset_file) as writer:
-            for responses_file in responses_files:
-                with open(responses_file, "r") as f_in:
-                    for execution_response_string in f_in:
-                        total_responses_count += 1
+        staging_dir = tempfile.mkdtemp(dir=self.working_dir, prefix=".curator-code-dataset-")
+        try:
+            staged_dataset_file = os.path.join(staging_dir, "dataset.arrow")
+            with ArrowWriter(path=staged_dataset_file) as writer:
+                for responses_file in responses_files:
+                    with open(responses_file, "r") as f_in:
+                        for execution_response_string in f_in:
+                            total_responses_count += 1
 
-                        response = CodeExecutionResponse.model_validate_json(execution_response_string)
+                            response = CodeExecutionResponse.model_validate_json(execution_response_string)
 
-                        if self.code_formatter.code_output:
-                            try:
-                                dataset_rows = self.code_formatter.code_output(
-                                    response.code_api_request.execution_request.original_row,
-                                    response.exec_output,
-                                )
-                            except Exception as e:
-                                logger.error(f"Exception raised in your `parse_func`. {error_help}")
-                                os.remove(dataset_file)
-                                raise e
-                            if not isinstance(dataset_rows, list):
-                                dataset_rows = [dataset_rows]
-                        else:
-                            raise ValueError("code_output is not implemented")
+                            if self.code_formatter.code_output:
+                                try:
+                                    dataset_rows = self.code_formatter.code_output(
+                                        response.code_api_request.execution_request.original_row,
+                                        response.exec_output,
+                                    )
+                                except Exception as e:
+                                    logger.error(f"Exception raised in your `parse_func`. {error_help}")
+                                    raise e
+                                if not isinstance(dataset_rows, list):
+                                    dataset_rows = [dataset_rows]
+                            else:
+                                raise ValueError("code_output is not implemented")
 
-                        for row in dataset_rows:
-                            if isinstance(row, BaseModel):
-                                row = row.model_dump()
+                            for row in dataset_rows:
+                                if isinstance(row, BaseModel):
+                                    row = row.model_dump()
 
-                            if not isinstance(row, dict):
-                                os.remove(dataset_file)
-                                raise ValueError(
-                                    f"Got invalid row {row} of type {type(row)} from `parse_func`. This should be type <class 'dict'>. {error_help}"
-                                )
-                            if not row:
-                                os.remove(dataset_file)
-                                raise ValueError(f"Got empty row {row} from `parse_func`. {error_help}")
-                            # Add the original row index to the row so that we can sort by it later.
-                            row["__original_row_idx"] = response.code_api_request.execution_request.original_row_idx
-                            writer.write(row)
+                                if not isinstance(row, dict):
+                                    raise ValueError(
+                                        f"Got invalid row {row} of type {type(row)} from `parse_func`. This should be type <class 'dict'>. {error_help}"
+                                    )
+                                if not row:
+                                    raise ValueError(f"Got empty row {row} from `parse_func`. {error_help}")
+                                # Add the original row index to the row so that we can sort by it later.
+                                row["__original_row_idx"] = response.code_api_request.execution_request.original_row_idx
+                                writer.write(row)
+                                output_rows_count += 1
 
-            logger.info(f"Read {total_responses_count} responses.")
-            error_sample_str = "\n".join(error_sample)
-            error_sample_msg = f"Sample of the first {len(error_sample)} errors encountered: \n {error_sample_str}"
-            if failed_responses_count == total_responses_count:
-                writer.write({"error": "All requests failed"})
-                writer.finalize()
-                os.remove(dataset_file)
-                raise ValueError(f"All requests failed. {error_sample_msg}")
-            else:
-                logger.info("Finalizing writer")
-                writer.finalize()
+                logger.info(f"Read {total_responses_count} responses.")
+                error_sample_str = "\n".join(error_sample)
+                error_sample_msg = f"Sample of the first {len(error_sample)} errors encountered: \n {error_sample_str}"
+                if failed_responses_count == total_responses_count:
+                    writer.write({"error": "All requests failed"})
+                    writer.finalize()
+                    raise ValueError(f"All requests failed. {error_sample_msg}")
+                else:
+                    logger.info("Finalizing writer")
+                    if output_rows_count == 0:
+                        writer.write_table(pyarrow.table({"__original_row_idx": pyarrow.array([], type=pyarrow.int64())}))
+                    writer.finalize()
 
-            if failed_responses_count > 0:
-                logger.warning(f"{failed_responses_count} requests failed.")
-                if self.config.require_all_responses:
-                    os.remove(dataset_file)
-                    raise ValueError(f"Some requests failed and require_all_responses is True. {error_sample_msg}")
+                if failed_responses_count > 0:
+                    logger.warning(f"{failed_responses_count} requests failed.")
+                    if self.config.require_all_responses:
+                        raise ValueError(f"Some requests failed and require_all_responses is True. {error_sample_msg}")
 
-            # number of responses matches number of requests
-            request_files = glob.glob(os.path.join(self.working_dir, "requests_*.jsonl"))
-            n_requests = 0
-            for request_file in request_files:
-                n_requests += count_lines(request_file)
+                # number of responses matches number of requests
+                request_files = glob.glob(os.path.join(self.working_dir, "requests_*.jsonl"))
+                n_requests = 0
+                for request_file in request_files:
+                    n_requests += count_lines(request_file)
 
-            if n_requests != total_responses_count:
-                logger.warning(
-                    f"{n_requests - total_responses_count} requests do not have responses. "
-                    f"n_requests is {n_requests} and n_responses is {total_responses_count}"
-                )
-                if self.config.require_all_responses:
-                    os.remove(dataset_file)
-                    raise ValueError("Some requests do not have responses and require_all_responses is True.")
+                if n_requests != total_responses_count:
+                    logger.warning(
+                        f"{n_requests - total_responses_count} requests do not have responses. "
+                        f"n_requests is {n_requests} and n_responses is {total_responses_count}"
+                    )
+                    if self.config.require_all_responses:
+                        raise ValueError("Some requests do not have responses and require_all_responses is True.")
+
+            os.replace(staged_dataset_file, dataset_file)
+        finally:
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
         return self._load_from_dataset_file(dataset_file)
 
