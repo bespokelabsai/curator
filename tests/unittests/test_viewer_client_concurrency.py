@@ -163,3 +163,37 @@ def test_close_drops_stale_client_from_closed_loop_safely(monkeypatch):
     # Calling close() in a brand-new loop must drop the stale client without raising.
     asyncio.run(client.close())
     assert client._async_client is None
+
+
+def test_semaphore_rotates_across_event_loops_when_saturated(monkeypatch):
+    created_clients = []
+
+    def _factory():
+        c = _LoopBoundAsyncClient()
+        created_clients.append(c)
+        return c
+
+    monkeypatch.setattr(client_module.httpx, "AsyncClient", _factory)
+    monkeypatch.setattr(client_module, "N_CONCURRENT_VIEWER_REQUESTS", 2)
+
+    client = Client(hosted=True)
+    client._session = "sess-sem-rotate"
+    sem_loop1 = client.semaphore
+
+    async def _saturate_loop1():
+        # Exceeding N_CONCURRENT_VIEWER_REQUESTS forces waiters to bind the semaphore to loop 1.
+        await asyncio.gather(*(client.session_inprogress() for _ in range(5)))
+        await client.close()
+
+    _run_in_fresh_loop(_saturate_loop1())
+
+    async def _saturate_loop2():
+        await asyncio.gather(*(client.stream_response('{"row": 0}', i) for i in range(5)))
+        await client.session_completed()
+        await client.close()
+
+    _run_in_fresh_loop(_saturate_loop2())
+
+    assert client.semaphore is not sem_loop1
+    assert len(created_clients) == 2
+    assert created_clients[1].is_closed is True

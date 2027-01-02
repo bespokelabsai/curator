@@ -42,6 +42,7 @@ class Client:
         self._hosted = os.environ.get("CURATOR_VIEWER") in ["True", "true", "1", "t"]
         self._hosted = self._hosted or hosted
         self.semaphore = asyncio.Semaphore(N_CONCURRENT_VIEWER_REQUESTS)
+        self._semaphore_loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] | None = None
         self._async_client = None
         self._async_client_loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] | None = None
         self.api_key = os.environ.get("BESPOKE_API_KEY")
@@ -143,6 +144,15 @@ class Client:
             logger.warning(f"Failed to create session: {response.status_code}, {response.text}")
             return str(uuid.uuid4().hex)
 
+    def _get_semaphore(self) -> asyncio.Semaphore:
+        """Return a Semaphore bound to the currently running event loop."""
+        current_loop = asyncio.get_running_loop()
+        bound_loop = self._semaphore_loop_ref() if self._semaphore_loop_ref is not None else None
+        if bound_loop is not None and bound_loop is not current_loop:
+            self.semaphore = asyncio.Semaphore(N_CONCURRENT_VIEWER_REQUESTS)
+        self._semaphore_loop_ref = weakref.ref(current_loop)
+        return self.semaphore
+
     def _get_async_client(self) -> httpx.AsyncClient:
         """Return an AsyncClient bound to the currently running event loop."""
         current_loop = asyncio.get_running_loop()
@@ -155,7 +165,7 @@ class Client:
     async def _update_state(self):
         if self._refused or not self.session:
             return
-        async with self.semaphore:
+        async with self._get_semaphore():
             if self._refused or not self.session:
                 return
             client = self._get_async_client()
@@ -189,7 +199,7 @@ class Client:
             return
 
         response_data = json.dumps({"response_data": response_data})
-        async with self.semaphore:
+        async with self._get_semaphore():
             # A row that waited here while another was refused or session cleared sends nothing.
             if not self.session or self._refused:
                 return
@@ -221,7 +231,7 @@ class Client:
 
         info = status_tracker.cost_info()
 
-        async with self.semaphore:
+        async with self._get_semaphore():
             if not self.session or self._refused:
                 return
             # Re-check under the semaphore so concurrent completions do not fire a burst of PUTs.
