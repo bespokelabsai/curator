@@ -87,6 +87,11 @@ class AgentStatusTracker:
         """Initialize the tracker."""
         self.input_cost_per_million = self.input_cost_per_million or {"seeder": None, "partner": None}
         self.output_cost_per_million = self.output_cost_per_million or {"seeder": None, "partner": None}
+        self._seeder_input_tokens = 0
+        self._seeder_output_tokens = 0
+        self._partner_input_tokens = 0
+        self._partner_output_tokens = 0
+        self._tracker_stopped = False
 
         # Initialize model costs for both agents
         if self.seeder_model:
@@ -179,6 +184,14 @@ class AgentStatusTracker:
         """Start the rich progress tracker."""
         self._console = _CONSOLE
 
+        # Safety check: ensure any existing live display on the shared console is stopped.
+        if hasattr(self._console, "_live") and self._console._live is not None:
+            try:
+                self._console._live.stop()
+                self._console._live = None
+            except Exception:
+                self._console._live = None
+
         # Create progress bar display
         self._progress = Progress(
             BarColumn(bar_width=None),
@@ -248,14 +261,24 @@ class AgentStatusTracker:
         """
         self.current_turn += 1
         self.current_agent = agent
-        self.num_responses += 1
-        if not response_success:
+        if response_success:
+            self.num_responses += 1
+        else:
             self.num_errors += 1
 
         if token_usage:
-            self.total_tokens.input += token_usage.input
-            self.total_tokens.output += token_usage.output
-            self.total_tokens.total += token_usage.total
+            input_tokens = token_usage.input or 0
+            output_tokens = token_usage.output or 0
+            total_tokens = token_usage.total if token_usage.total is not None else input_tokens + output_tokens
+            self.total_tokens.input = (self.total_tokens.input or 0) + input_tokens
+            self.total_tokens.output = (self.total_tokens.output or 0) + output_tokens
+            self.total_tokens.total = (self.total_tokens.total or 0) + total_tokens
+            if agent == AgentTurn.SEEDER:
+                self._seeder_input_tokens += input_tokens
+                self._seeder_output_tokens += output_tokens
+            else:
+                self._partner_input_tokens += input_tokens
+                self._partner_output_tokens += output_tokens
 
         if cost:
             self.total_cost += cost
@@ -267,7 +290,8 @@ class AgentStatusTracker:
         current_time = time.time()
 
         if USE_RICH_DISPLAY:
-            self._refresh_console()
+            if hasattr(self, "_progress") and hasattr(self, "_stats"):
+                self._refresh_console()
         else:
             if self.pbar:
                 self.pbar.n = self.current_turn
@@ -277,7 +301,7 @@ class AgentStatusTracker:
                     f"{ERROR}{self.num_errors} errors{END} • "
                     f"{METRIC}{self.current_turn}/{self.max_turns} turns{END} • "
                     f"{COST}${self.total_cost:.3f} spent{END} • "
-                    f"{METRIC}{self.total_tokens.total:,} tokens{END}]"
+                    f"{METRIC}{self.total_tokens.total or 0:,} tokens{END}]"
                 )
                 self.pbar.refresh()
 
@@ -285,10 +309,14 @@ class AgentStatusTracker:
 
     def _refresh_console(self):
         """Refresh the console display with latest stats."""
-        # Calculate stats
-        elapsed_minutes = (time.time() - self.start_time) / 60
-        input_tpm = self.total_tokens.input / max(0.001, elapsed_minutes)
-        output_tpm = self.total_tokens.output / max(0.001, elapsed_minutes)
+        # Calculate stats using a single timestamp snapshot
+        elapsed_seconds = max(0.0, time.time() - self.start_time)
+        elapsed_minutes = elapsed_seconds / 60
+        total_input = self.total_tokens.input or 0
+        total_output = self.total_tokens.output or 0
+        total_tokens = self.total_tokens.total if self.total_tokens.total is not None else total_input + total_output
+        input_tpm = total_input / max(0.001, elapsed_minutes)
+        output_tpm = total_output / max(0.001, elapsed_minutes)
         cost_per_minute = self.total_cost / max(0.01, elapsed_minutes)
 
         # Format stats text
@@ -302,15 +330,15 @@ class AgentStatusTracker:
             f"[white]•[/white] "
             f"[white]Errors:[/white] [red]{self.num_errors}[/red]\n"
             f"[bold white]Time:[/bold white] "
-            f"[white]Elapsed:[/white] [blue]{time.time() - self.start_time:.1f}s[/blue]\n"
+            f"[white]Elapsed:[/white] [blue]{elapsed_seconds:.1f}s[/blue]\n"
             f"[bold white]Tokens:[/bold white] "
-            f"[white]Input:[/white] [blue]{self.total_tokens.input:,}[/blue] "
+            f"[white]Input:[/white] [blue]{total_input:,}[/blue] "
             f"([blue]{input_tpm:.0f}/min[/blue]) "
             f"[white]•[/white] "
-            f"[white]Output:[/white] [blue]{self.total_tokens.output:,}[/blue] "
+            f"[white]Output:[/white] [blue]{total_output:,}[/blue] "
             f"([blue]{output_tpm:.0f}/min[/blue]) "
             f"[white]•[/white] "
-            f"[white]Total:[/white] [blue]{self.total_tokens.total:,}[/blue]\n"
+            f"[white]Total:[/white] [blue]{total_tokens:,}[/blue]\n"
             f"[bold white]Cost:[/bold white] "
             f"[white]Total:[/white] [red]${self.total_cost:.3f}[/red] "
             f"[white]•[/white] "
@@ -340,11 +368,17 @@ class AgentStatusTracker:
 
     def stop_tracker(self):
         """Stop the tracker and display final statistics."""
+        if self._tracker_stopped:
+            return
+        self._tracker_stopped = True
+
         if USE_RICH_DISPLAY:
-            if hasattr(self, "_live"):
+            if hasattr(self, "_live") and self._live is not None:
                 self._live.stop()
-                self._console.print(self._progress)
-                self._console.print(self._stats)
+                self._live = None
+                if hasattr(self, "_console") and self._console is not None:
+                    self._console.print(self._progress)
+                    self._console.print(self._stats)
         else:
             if self.pbar:
                 self.pbar.close()
@@ -380,32 +414,38 @@ class AgentStatusTracker:
         table.add_column("Metric", style="cyan")
         table.add_column("Value", style="yellow")
 
+        elapsed_seconds = max(0.0, time.time() - self.start_time)
+        elapsed_minutes = elapsed_seconds / 60
+        total_input = self.total_tokens.input or 0
+        total_output = self.total_tokens.output or 0
+        total_tokens = self.total_tokens.total if self.total_tokens.total is not None else total_input + total_output
+        denom = max(1, self.num_responses)
+
         # Conversation Information
         table.add_row("Agents", f"{self.seeder_name} ↔ {self.partner_name}")
         table.add_row("Total Turns", str(self.max_turns))
         table.add_row("Completed Turns", str(self.current_turn))
         table.add_row("Successful Responses", f"[green]{self.num_responses}[/green]")
         table.add_row("Errors", f"[red]{self.num_errors}[/red]")
-        table.add_row("Total Time", f"{time.time() - self.start_time:.2f}s")
-        table.add_row("Average Time per Turn", f"{(time.time() - self.start_time) / max(1, self.current_turn):.2f}s")
+        table.add_row("Total Time", f"{elapsed_seconds:.2f}s")
+        table.add_row("Average Time per Response", f"{elapsed_seconds / denom:.2f}s")
 
         # Token Statistics
         table.add_row("", "")  # Empty row for spacing
         table.add_row("Token Statistics", "", style="bold magenta")
-        table.add_row("Total Input Tokens", f"{self.total_tokens.input:,}")
-        table.add_row("Total Output Tokens", f"{self.total_tokens.output:,}")
-        table.add_row("Total Tokens", f"{self.total_tokens.total:,}")
-        if self.current_turn > 0:
-            table.add_row("Average Input Tokens per Turn", f"{self.total_tokens.input / self.current_turn:.0f}")
-            table.add_row("Average Output Tokens per Turn", f"{self.total_tokens.output / self.current_turn:.0f}")
+        table.add_row("Total Input Tokens", f"{total_input:,}")
+        table.add_row("Total Output Tokens", f"{total_output:,}")
+        table.add_row("Total Tokens", f"{total_tokens:,}")
+        if self.num_responses > 0:
+            table.add_row("Average Input Tokens per Response", f"{total_input / denom:.0f}")
+            table.add_row("Average Output Tokens per Response", f"{total_output / denom:.0f}")
 
         # Cost Statistics
         table.add_row("", "")  # Empty row for spacing
         table.add_row("Cost Statistics", "", style="bold magenta")
         table.add_row("Total Cost", f"[red]${self.total_cost:.3f}[/red]")
-        if self.current_turn > 0:
-            table.add_row("Average Cost per Turn", f"[red]${self.total_cost / self.current_turn:.3f}[/red]")
-        elapsed_minutes = (time.time() - self.start_time) / 60
+        if self.num_responses > 0:
+            table.add_row("Average Cost per Response", f"[red]${self.total_cost / denom:.3f}[/red]")
         table.add_row("Cost per Minute", f"[red]${self.total_cost / max(0.01, elapsed_minutes):.3f}[/red]")
 
         # Model Pricing
@@ -418,13 +458,19 @@ class AgentStatusTracker:
         table.add_row("  Input Cost per 1M Tokens", self.input_cost_str["partner"])
         table.add_row("  Output Cost per 1M Tokens", self.output_cost_str["partner"])
 
-        self._console.print(table)
+        console = getattr(self, "_console", _CONSOLE)
+        console.print(table)
 
     def _display_simple_final_stats(self):
         """Display final statistics in plain text format."""
-        elapsed_minutes = (time.time() - self.start_time) / 60
-        input_tpm = self.total_tokens.input / max(0.001, elapsed_minutes)
-        output_tpm = self.total_tokens.output / max(0.001, elapsed_minutes)
+        elapsed_seconds = max(0.0, time.time() - self.start_time)
+        elapsed_minutes = elapsed_seconds / 60
+        total_input = self.total_tokens.input or 0
+        total_output = self.total_tokens.output or 0
+        total_tokens = self.total_tokens.total if self.total_tokens.total is not None else total_input + total_output
+        denom = max(1, self.num_responses)
+        input_tpm = total_input / max(0.001, elapsed_minutes)
+        output_tpm = total_output / max(0.001, elapsed_minutes)
         cost_per_minute = self.total_cost / max(0.01, elapsed_minutes)
 
         stats = [
@@ -434,19 +480,19 @@ class AgentStatusTracker:
             f"{HEADER}Completed Turns:{END} {METRIC}{self.current_turn}{END}",
             f"{HEADER}Successful Responses:{END} {SUCCESS}{self.num_responses}{END}",
             f"{HEADER}Errors:{END} {ERROR}{self.num_errors}{END}",
-            f"{HEADER}Total Time:{END} {METRIC}{time.time() - self.start_time:.2f}s{END}",
-            f"{HEADER}Average Time per Turn:{END} {METRIC}{(time.time() - self.start_time) / max(1, self.current_turn):.2f}s{END}",
+            f"{HEADER}Total Time:{END} {METRIC}{elapsed_seconds:.2f}s{END}",
+            f"{HEADER}Average Time per Response:{END} {METRIC}{elapsed_seconds / denom:.2f}s{END}",
             "",
             f"{HEADER}Token Statistics:{END}",
-            f"  Total Input Tokens: {METRIC}{self.total_tokens.input:,}{END} ({input_tpm:.0f}/min)",
-            f"  Total Output Tokens: {METRIC}{self.total_tokens.output:,}{END} ({output_tpm:.0f}/min)",
-            f"  Total Tokens: {METRIC}{self.total_tokens.total:,}{END}",
-            f"  Average Input Tokens per Turn: {METRIC}{self.total_tokens.input / max(1, self.current_turn):.0f}{END}",
-            f"  Average Output Tokens per Turn: {METRIC}{self.total_tokens.output / max(1, self.current_turn):.0f}{END}",
+            f"  Total Input Tokens: {METRIC}{total_input:,}{END} ({input_tpm:.0f}/min)",
+            f"  Total Output Tokens: {METRIC}{total_output:,}{END} ({output_tpm:.0f}/min)",
+            f"  Total Tokens: {METRIC}{total_tokens:,}{END}",
+            f"  Average Input Tokens per Response: {METRIC}{total_input / denom:.0f}{END}",
+            f"  Average Output Tokens per Response: {METRIC}{total_output / denom:.0f}{END}",
             "",
             f"{HEADER}Cost Statistics:{END}",
             f"  Total Cost: {COST}${self.total_cost:.3f}{END}",
-            f"  Average Cost per Turn: {COST}${self.total_cost / max(1, self.current_turn):.3f}{END}",
+            f"  Average Cost per Response: {COST}${self.total_cost / denom:.3f}{END}",
             f"  Cost per Minute: {COST}${cost_per_minute:.3f}{END}",
             "",
             f"{HEADER}Model Pricing:{END}",
@@ -461,5 +507,9 @@ class AgentStatusTracker:
 
     def __del__(self):
         """Ensure live display is stopped on deletion."""
-        if hasattr(self, "_live"):
-            self._live.stop()
+        if hasattr(self, "_live") and self._live is not None:
+            try:
+                self._live.stop()
+            except Exception:
+                pass
+            self._live = None
