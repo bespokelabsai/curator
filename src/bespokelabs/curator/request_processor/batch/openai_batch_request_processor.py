@@ -400,35 +400,40 @@ class OpenAIBatchRequestProcessor(BaseBatchRequestProcessor, OpenAIRequestMixin)
                 # TODO: Do we need to handle this?
                 error_file_content = await self.client.files.content(openai_batch.error_file_id)  # noqa: F841
 
-            if openai_batch.status == "completed" and openai_batch.output_file_id:
-                logger.debug(f"Batch {batch.id} completed and downloaded")
-                if self.config.delete_successful_batch_files:
+        if openai_batch.status == "completed" and openai_batch.output_file_id:
+            logger.debug(f"Batch {batch.id} completed and downloaded")
+            if self.config.delete_successful_batch_files:
+                if openai_batch.input_file_id:
                     await self.delete_file(openai_batch.input_file_id, self.semaphore)
-                    await self.delete_file(openai_batch.output_file_id, self.semaphore)
+                await self.delete_file(openai_batch.output_file_id, self.semaphore)
 
-            # Failed batches with an error file
-            elif openai_batch.status == "failed" and openai_batch.error_file_id:
-                logger.warning(f"Batch {batch.id} failed\n. Errors will be parsed below.")
-                if self.config.delete_failed_batch_files:
+        # Failed batches with an error file
+        elif openai_batch.status == "failed" and openai_batch.error_file_id:
+            logger.warning(f"Batch {batch.id} failed\n. Errors will be parsed below.")
+            if self.config.delete_failed_batch_files:
+                if openai_batch.input_file_id:
                     await self.delete_file(openai_batch.input_file_id, self.semaphore)
-                    await self.delete_file(openai_batch.error_file_id, self.semaphore)
+                await self.delete_file(openai_batch.error_file_id, self.semaphore)
 
-            # Failed batches without an error file
-            elif openai_batch.status == "failed" and not openai_batch.error_file_id:
-                errors = "\n".join([str(error) for error in openai_batch.errors.data])
-                logger.error(
-                    f"Batch {batch.id} failed and likely failed validation. "
-                    f"Batch errors: {errors}. "
-                    f"Check https://platform.openai.com/batches/{batch.id} for more details."
-                )
-                if self.config.delete_failed_batch_files:
-                    await self.delete_file(openai_batch.input_file_id, self.semaphore)
+        # Failed batches without an error file
+        elif openai_batch.status == "failed" and not openai_batch.error_file_id:
+            error_items = openai_batch.errors.data if openai_batch.errors and openai_batch.errors.data else []
+            errors = "\n".join([str(error) for error in error_items])
+            logger.error(
+                f"Batch {batch.id} failed and likely failed validation. "
+                f"Batch errors: {errors}. "
+                f"Check https://platform.openai.com/batches/{batch.id} for more details."
+            )
+            if self.config.delete_failed_batch_files and openai_batch.input_file_id:
+                await self.delete_file(openai_batch.input_file_id, self.semaphore)
 
-            # Cancelled or expired batches
-            elif openai_batch.status == "cancelled" or openai_batch.status == "expired":
-                logger.warning(f"Batch {batch.id} was cancelled or expired")
-                if self.config.delete_successful_batch_files:
+        # Cancelled or expired batches
+        elif openai_batch.status == "cancelled" or openai_batch.status == "expired":
+            logger.warning(f"Batch {batch.id} was cancelled or expired")
+            if self.config.delete_successful_batch_files:
+                if openai_batch.input_file_id:
                     await self.delete_file(openai_batch.input_file_id, self.semaphore)
+                if openai_batch.output_file_id:
                     await self.delete_file(openai_batch.output_file_id, self.semaphore)
 
         responses = []
@@ -458,6 +463,9 @@ class OpenAIBatchRequestProcessor(BaseBatchRequestProcessor, OpenAIRequestMixin)
         """
         async with self.semaphore:
             batch_object = await self.retrieve_batch(batch)
+            if batch_object is None:
+                logger.warning(f"Batch {batch.id} could not be retrieved, cannot cancel")
+                return None
             if batch_object.is_finished:
                 logger.warning(f"Batch {batch.id} is either already cancelled or completed, cannot cancel")
                 return batch_object
@@ -465,7 +473,7 @@ class OpenAIBatchRequestProcessor(BaseBatchRequestProcessor, OpenAIRequestMixin)
                 response = await self.client.batches.cancel(batch.id)
                 if not response.cancelling_at:
                     raise ValueError(
-                        "Cancellation request sent but cancellation was not successfully initiated by OpenAI backend. Response returned: {response}"
+                        f"Cancellation request sent but cancellation was not successfully initiated by OpenAI backend. Response returned: {response}"
                     )
                 logger.info(f"Successfully canceled batch {batch.id}.")
                 return batch_object

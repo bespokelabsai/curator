@@ -321,9 +321,14 @@ class BaseBatchRequestProcessor(BaseRequestProcessor):
         """Set cost information for the current model."""
         # Set cost information if available
         if self.prompt_formatter.model_name in model_cost:
-            # Batch requests are 50% cheaper
-            self.tracker.input_cost_per_million = (model_cost[self.prompt_formatter.model_name]["input_cost_per_token"] * 1_000_000) * 0.5
-            self.tracker.output_cost_per_million = (model_cost[self.prompt_formatter.model_name]["output_cost_per_token"] * 1_000_000) * 0.5
+            model_pricing = model_cost[self.prompt_formatter.model_name]
+            input_cost = model_pricing.get("input_cost_per_token")
+            output_cost = model_pricing.get("output_cost_per_token")
+            if input_cost is not None:
+                # Batch requests are 50% cheaper
+                self.tracker.input_cost_per_million = (input_cost * 1_000_000) * 0.5
+            if output_cost is not None:
+                self.tracker.output_cost_per_million = (output_cost * 1_000_000) * 0.5
         else:
             from bespokelabs.curator.cost import external_model_cost
 
@@ -449,6 +454,13 @@ class BaseBatchRequestProcessor(BaseRequestProcessor):
 
         return api_specific_requests
 
+    @staticmethod
+    def _response_file_for_request_file(request_file: str) -> str:
+        request_dir = os.path.dirname(request_file)
+        request_filename = os.path.basename(request_file)
+        response_filename = request_filename.replace("requests_", "responses_")
+        return os.path.join(request_dir, response_filename)
+
     async def download_batch_to_response_file(self, batch: GenericBatch) -> str | None:
         """Download and process completed batch results."""
         responses = await self.download_batch(batch)
@@ -461,10 +473,6 @@ class BaseBatchRequestProcessor(BaseRequestProcessor):
             response_file = await self.generic_response_file_from_responses(responses, batch)
 
         logger.debug(f"Batch {batch.id} written to {response_file}")
-
-        if self.config.delete_successful_batch_files:
-            await self.delete_file(batch.input_file_id, self.semaphore)
-            await self.delete_file(batch.output_file_id, self.semaphore)
 
         # Update tracker with downloaded batch
         self.tracker.mark_as_downloaded(batch)
@@ -658,7 +666,7 @@ class BaseBatchRequestProcessor(BaseRequestProcessor):
 
         # check existing response files for resuming
         for batch in self.tracker.downloaded_batches.values():
-            response_file = batch.request_file.replace("requests_", "responses_")
+            response_file = self._response_file_for_request_file(batch.request_file)
             completed_request_ids, completed_parsed_responses = self.validate_existing_response_file(response_file)
             self.tracker.num_parsed_responses += completed_parsed_responses
             n_total_batch_requests = self.read_metadata_file(batch.request_file).get("num_jobs")
@@ -734,7 +742,7 @@ class BaseBatchRequestProcessor(BaseRequestProcessor):
         Args:
             batch: The batch object to resubmit.
         """
-        response_file = batch.request_file.replace("requests_", "responses_")
+        response_file = self._response_file_for_request_file(batch.request_file)
         completed_request_ids, _ = self.validate_existing_response_file(response_file)
         await self.submit_batch_from_request_file(batch.request_file, completed_request_ids, attempts_left=batch.attempts_left)
         self.tracker.mark_as_resubmitted(batch)
