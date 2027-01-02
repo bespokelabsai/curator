@@ -89,8 +89,8 @@ class PromptFormatter:
         if self.system_prompt:
             if any(msg["role"] == "system" for msg in messages):
                 raise ValueError("System prompt already exists in the messages")
-            messages.insert(0, {"role": "system", "content": self.system_prompt})
-        return messages
+            return [{"role": "system", "content": self.system_prompt}, *messages]
+        return list(messages)
 
     def create_generic_request(self, row: _DictOrBaseModel, idx: int, generation_params_per_row: bool = False) -> GenericRequest:
         """Format the request object based off of `LLM` attributes.
@@ -116,15 +116,24 @@ class PromptFormatter:
         row_generation_params = copy.deepcopy(self.generation_params)
         # Specify generation_params given in the row if applicable
         if generation_params_per_row:
-            try:
-                # Convert generation_params back to dict
-                # Previously it was passed into the Dataset as a string to avoid automatic dictionary expansion
-                # See https://github.com/bespokelabsai/curator/issues/325 for more detail
-                loaded_params = json.loads(row["generation_params"])
-                # Update only the keys that exist in row-level generation_params
-                row_generation_params.update(loaded_params)
-            except json.JSONDecodeError:
-                logger.warning(f"Failed to parse generation params as JSON: {row['generation_params']}. Using default generation params.")
+            raw_params = row.get("generation_params")
+            if raw_params is None:
+                pass
+            elif isinstance(raw_params, dict):
+                row_generation_params.update(raw_params)
+            else:
+                try:
+                    # Convert generation_params back to dict
+                    # Previously it was passed into the Dataset as a string to avoid automatic dictionary expansion
+                    # See https://github.com/bespokelabsai/curator/issues/325 for more detail
+                    loaded_params = json.loads(raw_params)
+                    if isinstance(loaded_params, dict):
+                        # Update only the keys that exist in row-level generation_params
+                        row_generation_params.update(loaded_params)
+                    else:
+                        logger.warning(f"Expected JSON object for generation params, got {type(loaded_params).__name__}. Using default generation params.")
+                except json.JSONDecodeError:
+                    logger.warning(f"Failed to parse generation params as JSON: {raw_params}. Using default generation params.")
 
         return GenericRequest(
             model=self.model_name,
@@ -171,8 +180,8 @@ class PromptFormatter:
             else:
                 response_dict = response_message
 
-            # Then construct the Pydantic model from the parsed dict
-            response_message = self.response_format(**response_dict)
+            # Then construct the Pydantic model from the parsed value
+            response_message = self.response_format.model_validate(response_dict)
             return response_message
 
         except ValidationError as e:
@@ -200,6 +209,6 @@ class PromptFormatter:
                 response_message = json.loads(response_message)
             except json.JSONDecodeError:
                 logger.warning(f"Failed to parse response as JSON: {response_message}, skipping this response.")
-                response_message = None
                 response_errors = [f"Failed to parse response as JSON: {response_message}"]
+                response_message = None
         return response_message, response_errors
