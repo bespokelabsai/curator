@@ -89,7 +89,7 @@ class BatchStatusTracker(BaseModel):
     num_parsed_responses: int = Field(default=0)
 
     # Curator Viewer Client field
-    viewer_client: Optional[Client] = Field(default=None)
+    viewer_client: Optional[Client] = Field(default=None, exclude=True)
 
     # Add fields for cost projections
     projected_remaining_cost: float = Field(default=0.0)
@@ -109,8 +109,11 @@ class BatchStatusTracker(BaseModel):
         # Initialize cost strings with appropriate formatting based on display mode
         try:
             if self.model in model_cost:
-                self.input_cost_per_million = model_cost[self.model]["input_cost_per_token"] * 1_000_000
-                self.output_cost_per_million = model_cost[self.model]["output_cost_per_token"] * 1_000_000
+                model_pricing = model_cost[self.model]
+                input_cost = model_pricing.get("input_cost_per_token")
+                output_cost = model_pricing.get("output_cost_per_token")
+                self.input_cost_per_million = input_cost * 1_000_000 if input_cost is not None else None
+                self.output_cost_per_million = output_cost * 1_000_000 if output_cost is not None else None
             elif self.compatible_provider:
                 from bespokelabs.curator.cost import external_model_cost
 
@@ -119,8 +122,10 @@ class BatchStatusTracker(BaseModel):
                     provider=self.compatible_provider,
                     completion_window=self.completion_window,
                 )
-                self.input_cost_per_million = costs["input_cost_per_token"] * 1_000_000
-                self.output_cost_per_million = costs["output_cost_per_token"] * 1_000_000
+                input_cost = costs.get("input_cost_per_token")
+                output_cost = costs.get("output_cost_per_token")
+                self.input_cost_per_million = input_cost * 1_000_000 if input_cost is not None else None
+                self.output_cost_per_million = output_cost * 1_000_000 if output_cost is not None else None
         except Exception as e:
             logger.warning(f"Could not determine model costs: {e}")
             self.input_cost_per_million = None
@@ -235,12 +240,13 @@ class BatchStatusTracker(BaseModel):
             projected_cost = avg_cost * self.n_total_requests
 
             # Update TQDM description with key metrics
-            self.pbar.set_description(
-                f"Processing {MODEL}{self.model}{END} "
-                f"[Batches: {SUCCESS}{self.n_downloaded_batches}✓{END}/{WARNING}{self.n_submitted_batches}⋯{END} • "
-                f"Reqs: {SUCCESS}{self.n_succeeded_requests}✓{END}/{WARNING}{self.n_in_progress_requests}⋯{END}/{ERROR}{self.n_failed_requests}✗{END} • "
-                f"{COST}${self.total_cost:.3f}{END}]"
-            )
+            if self.pbar is not None:
+                self.pbar.set_description(
+                    f"Processing {MODEL}{self.model}{END} "
+                    f"[Batches: {SUCCESS}{self.n_downloaded_batches}✓{END}/{WARNING}{self.n_submitted_batches}⋯{END} • "
+                    f"Reqs: {SUCCESS}{self.n_succeeded_requests}✓{END}/{WARNING}{self.n_in_progress_requests}⋯{END}/{ERROR}{self.n_failed_requests}✗{END} • "
+                    f"{COST}${self.total_cost:.3f}{END}]"
+                )
 
             # Add curator viewer link if available
             viewer_msg = ""
@@ -344,7 +350,7 @@ class BatchStatusTracker(BaseModel):
                 self._console.print(self._progress)
                 self._console.print(self._stats)
         else:
-            if hasattr(self, "pbar"):
+            if self.pbar is not None:
                 self.pbar.close()
                 # Log final stats
                 self._log_stats()
@@ -449,7 +455,8 @@ class BatchStatusTracker(BaseModel):
         table.add_row("Input Tokens per Minute", f"{input_tpm:.1f}")
         table.add_row("Output Tokens per Minute", f"{output_tpm:.1f}")
 
-        self._console.print(table)
+        console = getattr(self, "_console", _CONSOLE)
+        console.print(table)
 
     def _display_simple_final_stats(self):
         """Display final statistics in plain text format."""
@@ -687,8 +694,14 @@ class BatchStatusTracker(BaseModel):
 
     def model_dump_json(self, **kwargs) -> str:
         """Override model_dump_json to exclude non-serializable fields."""
-        kwargs.pop("exclude", None)  # Remove any existing exclude to avoid duplicate argument
-        return super().model_dump_json(exclude=self._excluded_fields, **kwargs)
+        exclude = kwargs.pop("exclude", None)
+        if exclude is None:
+            merged_exclude = set(self._excluded_fields)
+        elif isinstance(exclude, dict):
+            merged_exclude = {**{field: True for field in self._excluded_fields}, **exclude}
+        else:
+            merged_exclude = set(self._excluded_fields) | set(exclude)
+        return super().model_dump_json(exclude=merged_exclude, **kwargs)
 
     def _refresh_console(self):
         """Refresh the console display with latest stats."""
