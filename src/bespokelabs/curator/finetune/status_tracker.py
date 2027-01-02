@@ -6,14 +6,14 @@ from typing import Optional
 
 import tqdm
 from rich import box
-from rich.console import Console
+from rich.console import Console, Group
 from rich.live import Live
 from rich.panel import Panel
 from rich.progress import BarColumn, Progress, TextColumn, TimeElapsedColumn, TimeRemainingColumn
 from rich.table import Table
 
 from bespokelabs.curator.finetune.types import TrainingStats
-from bespokelabs.curator.log import _CONSOLE, USE_RICH_DISPLAY
+from bespokelabs.curator.log import _CONSOLE, USE_RICH_DISPLAY, logger
 from bespokelabs.curator.status_tracker.tqdm_constants.colors import END, HEADER, METRIC, MODEL
 
 
@@ -51,6 +51,15 @@ class FinetuneStatusTracker:
     def _start_rich_tracker(self, console: Optional[Console] = None):
         """Start the rich progress tracker."""
         self._console = _CONSOLE if console is None else console
+        self._tracker_stopped = False
+
+        # Safety check: ensure any existing live display on this console is stopped first.
+        if hasattr(self._console, "_live") and self._console._live is not None:
+            try:
+                self._console._live.stop()
+                self._console._live = None
+            except Exception:
+                self._console._live = None
 
         # Create progress bar display
         self._progress = Progress(
@@ -76,8 +85,8 @@ class FinetuneStatusTracker:
         self._task_id = self._progress.add_task(
             description="",
             total=self.total_steps,
-            completed=0,
-            epoch=1,
+            completed=self.current_step,
+            epoch=max(1, self.current_epoch),
             total_epochs=self.total_epochs,
         )
 
@@ -86,10 +95,13 @@ class FinetuneStatusTracker:
             description=self._format_stats_text(),
         )
 
-        # Create Live display
+        # Create Live display holding both progress bar and stats as Rich renderables
         self._live = Live(
             Panel(
-                self._progress,
+                Group(
+                    self._progress,
+                    self._stats,
+                ),
                 title=f"[bold]Fine-tuning {self.model}[/bold]",
                 box=box.ROUNDED,
             ),
@@ -110,7 +122,7 @@ class FinetuneStatusTracker:
 
     def _format_stats_text(self) -> str:
         """Format the stats text for display."""
-        elapsed = time.time() - self.start_time
+        elapsed = max(0.0, time.time() - self.start_time)
         steps_per_sec = self.current_step / max(0.001, elapsed)
         tokens_per_sec = self.tokens_processed / max(0.001, elapsed)
 
@@ -144,7 +156,7 @@ class FinetuneStatusTracker:
         self.samples_processed = stats.samples_processed
         self.learning_rate = stats.learning_rate
 
-        if stats.current_loss > 0:
+        if stats.current_loss >= 0:
             self.loss_history.append(stats.current_loss)
 
         self._update_display()
@@ -152,6 +164,8 @@ class FinetuneStatusTracker:
     def _update_display(self):
         """Update the progress display."""
         if USE_RICH_DISPLAY:
+            if not hasattr(self, "_progress") or not hasattr(self, "_stats"):
+                return
             self._progress.update(
                 self._task_id,
                 completed=self.current_step,
@@ -161,15 +175,6 @@ class FinetuneStatusTracker:
             self._stats.update(
                 self._stats_task_id,
                 description=self._format_stats_text(),
-            )
-
-            # Update the panel to include stats
-            self._live.update(
-                Panel(
-                    f"{self._progress}\n{self._stats}",
-                    title=f"[bold]Fine-tuning {self.model}[/bold]",
-                    box=box.ROUNDED,
-                )
             )
         else:
             if self.pbar:
@@ -181,9 +186,14 @@ class FinetuneStatusTracker:
 
     def stop_tracker(self):
         """Stop the tracker and display final statistics."""
+        if getattr(self, "_tracker_stopped", False):
+            return
+        self._tracker_stopped = True
+
         if USE_RICH_DISPLAY:
-            if hasattr(self, "_live"):
+            if hasattr(self, "_live") and self._live is not None:
                 self._live.stop()
+                self._live = None
         else:
             if self.pbar:
                 self.pbar.close()
@@ -192,7 +202,7 @@ class FinetuneStatusTracker:
 
     def display_final_stats(self):
         """Display final training statistics."""
-        elapsed = time.time() - self.start_time
+        elapsed = max(0.0, time.time() - self.start_time)
         avg_loss = sum(self.loss_history) / len(self.loss_history) if self.loss_history else 0.0
         final_loss = self.loss_history[-1] if self.loss_history else 0.0
 
@@ -218,7 +228,8 @@ class FinetuneStatusTracker:
         table.add_row("Steps/second", f"{self.current_step / max(0.001, elapsed):.2f}")
         table.add_row("Tokens/second", f"{self.tokens_processed / max(0.001, elapsed):.0f}")
 
-        self._console.print(table)
+        console = getattr(self, "_console", _CONSOLE)
+        console.print(table)
 
     def _display_simple_final_stats(self, elapsed: float, avg_loss: float, final_loss: float):
         """Display final stats in plain text."""
@@ -235,7 +246,7 @@ class FinetuneStatusTracker:
             f"  Steps/second: {METRIC}{self.current_step / max(0.001, elapsed):.2f}{END}",
             f"  Tokens/second: {METRIC}{self.tokens_processed / max(0.001, elapsed):.0f}{END}",
         ]
-        print("\n".join(stats))
+        logger.info("\n".join(stats))
 
     def get_stats(self) -> TrainingStats:
         """Get current training stats."""
@@ -248,5 +259,14 @@ class FinetuneStatusTracker:
             tokens_processed=self.tokens_processed,
             samples_processed=self.samples_processed,
             learning_rate=self.learning_rate,
-            elapsed_time=time.time() - self.start_time,
+            elapsed_time=max(0.0, time.time() - self.start_time),
         )
+
+    def __del__(self):
+        """Ensure live display is stopped on deletion."""
+        if hasattr(self, "_live") and self._live is not None:
+            try:
+                self._live.stop()
+            except Exception:
+                pass
+            self._live = None
