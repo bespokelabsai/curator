@@ -457,30 +457,30 @@ class BaseRequestProcessor(ABC):
         # Only publish a finalized, validated dataset. Interrupted builds must not
         # leave a loadable partial file at the cache path. Staging beside the cache
         # keeps os.replace on the same filesystem for an atomic publication.
+        use_fast_response_path = type(self)._process_response is BaseRequestProcessor._process_response
+        write_batch_size = 4096
         with tempfile.TemporaryDirectory(dir=self.working_dir, prefix=".curator-dataset-") as staging_dir:
             staged_dataset_file = os.path.join(staging_dir, "dataset.arrow")
             with ArrowWriter(path=staged_dataset_file) as writer:
+                row_batch: list[dict] = []
                 for responses_file in responses_files:
-                    with open(responses_file, "r") as f_in:
-                        for generic_response_string in f_in:
+                    if use_fast_response_path:
+                        record_iter = self._iter_response_records_fast(responses_file)
+                        for original_row_idx, original_row, response_message, response_errors in record_iter:
                             total_responses_count += 1
-                            response = GenericResponse.model_validate_json(generic_response_string)
 
-                            if response.response_errors is not None:
+                            if response_errors is not None:
                                 failed_responses_count += 1
                                 if len(error_sample) < 10:
-                                    error_sample.append(str(response.response_errors))
+                                    error_sample.append(str(response_errors))
                                 continue
 
-                            # TODO: Find a way to not process responses that have already been processed
-                            # We cannot just check if parsed_response_message is not None because it could be from cached previous run
-                            # response.
-                            response.parsed_response_message = self._process_response(response)
-                            if response.parsed_response_message is None:
+                            parsed_rows = self._process_response_fields(original_row, response_message)
+                            if parsed_rows is None:
                                 failed_responses_count += 1
                                 continue
 
-                            for row in response.parsed_response_message:
+                            for row in parsed_rows:
                                 if isinstance(row, BaseModel):
                                     row = row.model_dump()
 
@@ -491,12 +491,61 @@ class BaseRequestProcessor(ABC):
                                 if not row:
                                     raise ValueError(f"Got empty row {row} from `parse_func`. {error_help}")
                                 # Add the original row index to the row so that we can sort by it later.
-                                row["__original_row_idx"] = response.generic_request.original_row_idx
-                                writer.write(row)
+                                row["__original_row_idx"] = original_row_idx
+                                row_batch.append(row)
                                 output_rows_count += 1
 
+                            if len(row_batch) >= write_batch_size:
+                                writer.write_table(pyarrow.Table.from_pylist(row_batch))
+                                row_batch.clear()
+
                             # An empty list intentionally filters a successful response.
-                            successful_indices.add(response.generic_request.original_row_idx)
+                            successful_indices.add(original_row_idx)
+                    else:
+                        with open(responses_file, "r") as f_in:
+                            for generic_response_string in f_in:
+                                total_responses_count += 1
+                                response = GenericResponse.model_validate_json(generic_response_string)
+
+                                if response.response_errors is not None:
+                                    failed_responses_count += 1
+                                    if len(error_sample) < 10:
+                                        error_sample.append(str(response.response_errors))
+                                    continue
+
+                                # TODO: Find a way to not process responses that have already been processed
+                                # We cannot just check if parsed_response_message is not None because it could be from cached previous run
+                                # response.
+                                response.parsed_response_message = self._process_response(response)
+                                if response.parsed_response_message is None:
+                                    failed_responses_count += 1
+                                    continue
+
+                                for row in response.parsed_response_message:
+                                    if isinstance(row, BaseModel):
+                                        row = row.model_dump()
+
+                                    if not isinstance(row, dict):
+                                        raise ValueError(
+                                            f"Got invalid row {row} of type {type(row)} from `parse_func`. This should be type <class 'dict'>. {error_help}"
+                                        )
+                                    if not row:
+                                        raise ValueError(f"Got empty row {row} from `parse_func`. {error_help}")
+                                    # Add the original row index to the row so that we can sort by it later.
+                                    row["__original_row_idx"] = response.generic_request.original_row_idx
+                                    row_batch.append(row)
+                                    output_rows_count += 1
+
+                                if len(row_batch) >= write_batch_size:
+                                    writer.write_table(pyarrow.Table.from_pylist(row_batch))
+                                    row_batch.clear()
+
+                                # An empty list intentionally filters a successful response.
+                                successful_indices.add(response.generic_request.original_row_idx)
+
+                if row_batch:
+                    writer.write_table(pyarrow.Table.from_pylist(row_batch))
+                    row_batch.clear()
 
                 logger.info(f"Read {total_responses_count} responses.")
                 error_sample_str = "\n".join(error_sample)
@@ -523,27 +572,17 @@ class BaseRequestProcessor(ABC):
 
                 # Get all request files
                 request_files = glob.glob(os.path.join(self.working_dir, "requests_*.jsonl"))
+                n_requests = sum(count_lines(request_file) for request_file in request_files)
 
-                # Write requests whose responses failed or are missing, excluding intentional filters.
-                with open(failed_requests_file, "w") as failed_file:
-                    for request_file in request_files:
-                        with open(request_file, "r") as f:
-                            for line in f:
-                                try:
-                                    request_data = json.loads(line.strip())
-                                    original_idx = request_data.get("original_row_idx")
-                                    if original_idx is not None and original_idx not in successful_indices:
-                                        failed_file.write(line)
-                                except json.JSONDecodeError:
-                                    continue
+                # Skip scanning request lines when every request completed without errors.
+                if failed_responses_count == 0 and n_requests == len(successful_indices):
+                    open(failed_requests_file, "wb").close()
+                else:
+                    self._write_failed_requests_and_count(request_files, successful_indices, failed_requests_file)
 
                 logger.info(f"Created file with failed requests at {failed_requests_file}")
 
                 # number of responses matches number of requests
-                request_files = glob.glob(os.path.join(self.working_dir, "requests_*.jsonl"))
-                n_requests = 0
-                for request_file in request_files:
-                    n_requests += count_lines(request_file)
 
                 if n_requests != total_responses_count:
                     logger.warning(
@@ -677,3 +716,382 @@ class BaseRequestProcessor(ABC):
                 return metadata
         except json.JSONDecodeError as e:
             raise ValueError(f"Invalid JSON in metadata file: {metadata_file}. Delete cache directory 'rm -rf {self.working_dir}' and try again.") from e
+
+    def _process_response_fields(self, original_row: dict, response_message: t.Any) -> list | None:
+        """Parse response fields directly using the same logic as _process_response without Pydantic model churn."""
+        try:
+            parsed_message = self.prompt_formatter.response_to_response_format(response_message)
+        except (json.JSONDecodeError, ValidationError):
+            logger.warning("Skipping response due to error parsing response message into response format")
+            return None
+
+        if self.prompt_formatter.parse_func:
+            try:
+                if _INTERNAL_PROMPT_KEY in original_row:
+                    row = original_row[_INTERNAL_PROMPT_KEY]
+                else:
+                    row = original_row
+                responses = self.prompt_formatter.parse_func(row, parsed_message)
+            except Exception as e:
+                logger.warning(f"Skipping response due to error in `parse_func` :: {e}")
+                return None
+
+            if not isinstance(responses, list):
+                responses = [responses]
+        else:
+            response_value = parsed_message
+            if hasattr(response_value, "model_dump"):
+                response_value = response_value.model_dump()
+            elif hasattr(response_value, "__dict__"):
+                response_value = response_value.__dict__
+            responses = [{"response": response_value}]
+        return responses
+
+    @staticmethod
+    def _decode_response_dict_fast(raw_line: bytes | str) -> tuple[int, dict, t.Any, list | None]:
+        """Decode a single GenericResponse JSONL line via stdlib json with exact Pydantic ValidationError fallback."""
+        try:
+            payload = json.loads(raw_line)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            response = GenericResponse.model_validate_json(raw_line)
+            return (
+                response.generic_request.original_row_idx,
+                response.generic_request.original_row,
+                response.response_message,
+                response.response_errors,
+            )
+
+        if not isinstance(payload, dict) or not (
+            "response_message" in payload
+            and "response_errors" in payload
+            and "raw_response" in payload
+            and "generic_request" in payload
+            and "created_at" in payload
+            and "finished_at" in payload
+        ):
+            response = GenericResponse.model_validate_json(raw_line)
+            return (
+                response.generic_request.original_row_idx,
+                response.generic_request.original_row,
+                response.response_message,
+                response.response_errors,
+            )
+
+        generic_request = payload["generic_request"]
+        response_errors = payload["response_errors"]
+        if (
+            not isinstance(generic_request, dict)
+            or not isinstance(generic_request.get("original_row"), dict)
+            or (response_errors is not None and not isinstance(response_errors, list))
+        ):
+            response = GenericResponse.model_validate_json(raw_line)
+            return (
+                response.generic_request.original_row_idx,
+                response.generic_request.original_row,
+                response.response_message,
+                response.response_errors,
+            )
+
+        row_idx = generic_request.get("original_row_idx")
+        if isinstance(row_idx, bool) or not isinstance(row_idx, int):
+            response = GenericResponse.model_validate_json(raw_line)
+            return (
+                response.generic_request.original_row_idx,
+                response.generic_request.original_row,
+                response.response_message,
+                response.response_errors,
+            )
+
+        return row_idx, generic_request["original_row"], payload["response_message"], response_errors
+
+    @staticmethod
+    def _infer_arrow_type_from_samples(samples: list[t.Any]) -> pyarrow.DataType | None:
+        """Infer a PyArrow type from up to N sampled JSON values, returning None if heterogeneous or unsupported."""
+        inferred: pyarrow.DataType | None = None
+        for value in samples:
+            if value is None:
+                continue
+            if isinstance(value, bool):
+                candidate = pyarrow.bool_()
+            elif isinstance(value, int):
+                candidate = pyarrow.int64()
+            elif isinstance(value, float):
+                candidate = pyarrow.float64()
+            elif isinstance(value, str):
+                candidate = pyarrow.string()
+            else:
+                return None
+            if inferred is None:
+                inferred = candidate
+            elif inferred != candidate:
+                if {inferred, candidate} == {pyarrow.int64(), pyarrow.float64()}:
+                    inferred = pyarrow.float64()
+                else:
+                    return None
+        return inferred if inferred is not None else pyarrow.null()
+
+    @classmethod
+    def _infer_response_arrow_schema(cls, sample_payloads: list[dict]) -> pyarrow.Schema | None:
+        """Infer an explicit PyArrow schema covering only fields needed by create_dataset_files."""
+        row_field_samples: dict[str, list[t.Any]] = {}
+        for payload in sample_payloads:
+            msg = payload.get("response_message")
+            if msg is not None and not isinstance(msg, str):
+                return None
+            errs = payload.get("response_errors")
+            if errs is not None and (not isinstance(errs, list) or not all(isinstance(e, str) for e in errs)):
+                return None
+            gr = payload.get("generic_request")
+            if not isinstance(gr, dict):
+                return None
+            orig = gr.get("original_row")
+            if not isinstance(orig, dict):
+                return None
+            for k, v in orig.items():
+                row_field_samples.setdefault(k, []).append(v)
+
+        orig_fields = []
+        for k, samples in row_field_samples.items():
+            arrow_type = cls._infer_arrow_type_from_samples(samples)
+            if arrow_type is None:
+                return None
+            orig_fields.append(pyarrow.field(k, arrow_type, nullable=True))
+
+        orig_struct = pyarrow.struct(orig_fields) if orig_fields else pyarrow.struct([])
+        return pyarrow.schema(
+            [
+                pyarrow.field("response_message", pyarrow.string(), nullable=True),
+                pyarrow.field("response_errors", pyarrow.list_(pyarrow.string()), nullable=True),
+                pyarrow.field("created_at", pyarrow.string(), nullable=True),
+                pyarrow.field("finished_at", pyarrow.string(), nullable=True),
+                pyarrow.field(
+                    "generic_request",
+                    pyarrow.struct(
+                        [
+                            pyarrow.field("original_row", orig_struct, nullable=False),
+                            pyarrow.field("original_row_idx", pyarrow.int64(), nullable=False),
+                        ]
+                    ),
+                    nullable=False,
+                ),
+            ]
+        )
+
+    @classmethod
+    def _iter_response_lines_direct(cls, responses_file: str, skip_lines: int = 0) -> t.Iterator[tuple[int, dict, t.Any, list | None]]:
+        """Stream response records line-by-line using stdlib json with exact Pydantic fallback."""
+        loads = json.loads
+        decode_fallback = GenericResponse.model_validate_json
+        with open(responses_file, "rb") as f_in:
+            for _ in range(skip_lines):
+                if not f_in.readline():
+                    return
+            for raw_line in f_in:
+                try:
+                    payload = loads(raw_line)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    response = decode_fallback(raw_line)
+                    yield (
+                        response.generic_request.original_row_idx,
+                        response.generic_request.original_row,
+                        response.response_message,
+                        response.response_errors,
+                    )
+                    continue
+
+                if (
+                    isinstance(payload, dict)
+                    and "response_message" in payload
+                    and "response_errors" in payload
+                    and "raw_response" in payload
+                    and "generic_request" in payload
+                    and "created_at" in payload
+                    and "finished_at" in payload
+                ):
+                    gr = payload["generic_request"]
+                    errs = payload["response_errors"]
+                    if isinstance(gr, dict):
+                        orig_row = gr.get("original_row")
+                        row_idx = gr.get("original_row_idx")
+                        if (
+                            isinstance(orig_row, dict)
+                            and not isinstance(row_idx, bool)
+                            and isinstance(row_idx, int)
+                            and (errs is None or isinstance(errs, list))
+                        ):
+                            yield row_idx, orig_row, payload["response_message"], errs
+                            continue
+
+                response = decode_fallback(raw_line)
+                yield (
+                    response.generic_request.original_row_idx,
+                    response.generic_request.original_row,
+                    response.response_message,
+                    response.response_errors,
+                )
+
+    def _iter_response_records_fast(self, responses_file: str) -> t.Iterator[tuple[int, dict, t.Any, list | None]]:
+        """Yield (row_idx, original_row, response_message, response_errors) using multi-threaded Arrow JSON streaming for large files."""
+        threshold_bytes = 1024 * 1024
+        try:
+            if os.path.getsize(responses_file) < threshold_bytes:
+                yield from self._iter_response_lines_direct(responses_file)
+                return
+        except OSError:
+            yield from self._iter_response_lines_direct(responses_file)
+            return
+
+        sample_payloads: list[dict] = []
+        sample_end_offset = 0
+        can_use_arrow_json = True
+        with open(responses_file, "rb") as probe_f:
+            for _ in range(32):
+                raw_line = probe_f.readline()
+                if not raw_line:
+                    break
+                try:
+                    payload = json.loads(raw_line)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    can_use_arrow_json = False
+                    break
+                if not isinstance(payload, dict) or "raw_response" not in payload:
+                    can_use_arrow_json = False
+                    break
+                gr = payload.get("generic_request")
+                if not isinstance(gr, dict) or isinstance(gr.get("original_row_idx"), bool) or not isinstance(gr.get("original_row_idx"), int):
+                    can_use_arrow_json = False
+                    break
+                sample_payloads.append(payload)
+                sample_end_offset = probe_f.tell()
+
+        if not can_use_arrow_json or not sample_payloads:
+            yield from self._iter_response_lines_direct(responses_file)
+            return
+
+        arrow_schema = self._infer_response_arrow_schema(sample_payloads)
+        if arrow_schema is None:
+            yield from self._iter_response_lines_direct(responses_file)
+            return
+
+        rows_yielded = 0
+        for payload in sample_payloads:
+            gr = payload["generic_request"]
+            rows_yielded += 1
+            yield gr["original_row_idx"], gr["original_row"], payload.get("response_message"), payload.get("response_errors")
+
+        if rows_yielded < len(sample_payloads) or sample_end_offset == 0:
+            return
+
+        import pyarrow.json as paj
+
+        need_fallback = False
+        try:
+            with open(responses_file, "rb") as stream_f:
+                stream_f.seek(sample_end_offset)
+                if not stream_f.peek(1):
+                    return
+                msg_idx = arrow_schema.get_field_index("response_message")
+                err_idx = arrow_schema.get_field_index("response_errors")
+                gr_idx = arrow_schema.get_field_index("generic_request")
+                reader = paj.open_json(
+                    pyarrow.PythonFile(stream_f, mode="r"),
+                    read_options=paj.ReadOptions(use_threads=True, block_size=4 * 1024 * 1024),
+                    parse_options=paj.ParseOptions(explicit_schema=arrow_schema, unexpected_field_behavior="ignore"),
+                )
+                for batch in reader:
+                    if batch.num_rows == 0:
+                        continue
+                    gr_col = batch.column(gr_idx)
+                    if gr_col.null_count > 0 or not pyarrow.types.is_struct(gr_col.type):
+                        need_fallback = True
+                        break
+                    orig_row_col = gr_col.field("original_row")
+                    orig_idx_col = gr_col.field("original_row_idx")
+                    if orig_row_col.null_count > 0 or orig_idx_col.null_count > 0:
+                        need_fallback = True
+                        break
+                    msgs = batch.column(msg_idx).to_pylist()
+                    errs = batch.column(err_idx).to_pylist()
+                    orig_rows = orig_row_col.to_pylist()
+                    orig_idxs = orig_idx_col.to_pylist()
+                    for orig_idx, orig_row, msg, err in zip(orig_idxs, orig_rows, msgs, errs):
+                        rows_yielded += 1
+                        yield orig_idx, orig_row, msg, err
+        except pyarrow.ArrowException:
+            need_fallback = True
+
+        if need_fallback:
+            yield from self._iter_response_lines_direct(responses_file, skip_lines=rows_yielded)
+
+    @staticmethod
+    def _write_failed_requests_and_count(
+        request_files: list[str],
+        successful_indices: set[int],
+        failed_requests_file: str,
+    ) -> int:
+        """Count total request lines and write failed/missing requests in a single pass."""
+        n_requests = 0
+        failed_out = None
+        key = b'"original_row_idx"'
+        loads = json.loads
+        tail_window = 256
+        try:
+            for request_file in request_files:
+                with open(request_file, "rb") as f:
+                    for raw in f:
+                        n_requests += 1
+                        raw_len = len(raw)
+                        search_start = raw_len - tail_window if raw_len > tail_window else 0
+                        pos = raw.rfind(key, search_start)
+                        if pos != -1:
+                            # Fast path: GenericRequest serializes original_row_idx as an integer
+                            # immediately followed by ,"generation_params": or ,"is_multimodal_prompt": or }.
+                            j = pos + len(key)
+                            n = raw_len
+                            while j < n and raw[j] in (32, 9):
+                                j += 1
+                            if j < n and raw[j] == 58:  # ':'
+                                j += 1
+                                while j < n and raw[j] in (32, 9):
+                                    j += 1
+                                num_start = j
+                                if j < n and raw[j] == 45:  # '-'
+                                    j += 1
+                                digit_start = j
+                                while j < n and 48 <= raw[j] <= 57:
+                                    j += 1
+                                if j > digit_start:
+                                    # Verify top-level position after original_row_idx value
+                                    if j < n and raw[j] == 44:  # ','
+                                        suffix = raw[j : j + 26]
+                                        if suffix.startswith(b',"generation_params":') or suffix.startswith(b',"is_multimodal_prompt":'):
+                                            idx_val = int(raw[num_start:j])
+                                            if idx_val in successful_indices:
+                                                continue
+                                    elif (
+                                        j < n
+                                        and raw[j] == 125
+                                        and (j + 1 == n or (j + 2 == n and raw[j + 1] == 10) or (j + 3 == n and raw[j + 1] == 13 and raw[j + 2] == 10))
+                                    ):
+                                        idx_val = int(raw[num_start:j])
+                                        if idx_val in successful_indices:
+                                            continue
+
+                        try:
+                            request_data = loads(raw)
+                        except (json.JSONDecodeError, UnicodeDecodeError):
+                            continue
+                        if isinstance(request_data, dict):
+                            original_idx = request_data.get("original_row_idx")
+                            if original_idx is not None and original_idx not in successful_indices:
+                                if failed_out is None:
+                                    failed_out = open(failed_requests_file, "wb")
+                                failed_out.write(raw)
+
+            if failed_out is None:
+                open(failed_requests_file, "wb").close()
+        finally:
+            if failed_out is not None:
+                failed_out.close()
+
+        return n_requests
